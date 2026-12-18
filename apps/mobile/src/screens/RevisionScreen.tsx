@@ -134,7 +134,7 @@ export function RevisionScreen({
 
       {loading && (
         <View style={styles.stateCard}>
-          <ActivityIndicator size="small" color="#1D4ED8" />
+          <ActivityIndicator size="small" color="#0B4F9C" />
           <Text style={styles.stateText}>Menghitung evaluasi S1 & S2...</Text>
         </View>
       )}
@@ -190,7 +190,7 @@ export function RevisionScreen({
                     <Text
                       style={[
                         styles.revDelta,
-                        { color: rev.delta >= 0 ? "#1D4ED8" : "#B45309" },
+                        { color: rev.delta >= 0 ? "#0B4F9C" : "#B45309" },
                       ]}
                     >
                       {rev.delta >= 0 ? "+" : ""}
@@ -323,7 +323,7 @@ const styles = StyleSheet.create({
   stateText: { fontSize: 13, color: "#64748B" },
   errorText: { fontSize: 13, color: "#DC2626" },
   retryBtn: {
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 8,
@@ -350,7 +350,7 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: 8,
   },
-  revBtnText: { fontSize: 12, fontWeight: "700", color: "#1D4ED8" },
+  revBtnText: { fontSize: 12, fontWeight: "700", color: "#0B4F9C" },
   emptyText: { fontSize: 13, color: "#64748B" },
   revLog: {
     backgroundColor: "#F8FAFC",
@@ -378,9 +378,9 @@ const styles = StyleSheet.create({
     borderColor: "#CBD5E1",
     alignItems: "center",
   },
-  semChipActive: { borderColor: "#1D4ED8", backgroundColor: "#EFF6FF" },
+  semChipActive: { borderColor: "#0B4F9C", backgroundColor: "#EFF6FF" },
   semText: { fontSize: 12, fontWeight: "600", color: "#475569" },
-  semTextActive: { color: "#1D4ED8" },
+  semTextActive: { color: "#0B4F9C" },
   input: {
     backgroundColor: "#FFFFFF",
     borderWidth: 1,
@@ -402,7 +402,7 @@ const styles = StyleSheet.create({
   cancelText: { color: "#1E293B", fontSize: 13, fontWeight: "700" },
   saveBtn: {
     flex: 2,
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingVertical: 12,
     borderRadius: 10,
     alignItems: "center",

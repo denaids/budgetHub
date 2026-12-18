@@ -105,7 +105,7 @@ const styles = StyleSheet.create({
   row: { flexDirection: "row", gap: 8 },
   primaryBtn: {
     flex: 1,
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingVertical: 10,
     borderRadius: 8,
     alignItems: "center",

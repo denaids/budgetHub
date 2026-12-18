@@ -332,7 +332,7 @@ export function RealisasiScreen({
 
       {loading && (
         <View style={styles.stateCard}>
-          <ActivityIndicator size="small" color="#1D4ED8" />
+          <ActivityIndicator size="small" color="#0B4F9C" />
           <Text style={styles.stateText}>Memuat transaksi Local...</Text>
         </View>
       )}
@@ -495,7 +495,7 @@ export function RealisasiScreen({
                 onPress={() => handleScanReceipt()}
                 disabled={scanningReceipt}
               >
-                <Text style={[styles.photoBtnText, { color: "#1D4ED8" }]}>
+                <Text style={[styles.photoBtnText, { color: "#0B4F9C" }]}>
                   {scanningReceipt ? "⏳ Memindai struk dengan Gemini..." : "✨ Scan Struk Otomatis (Gemini AI)"}
                 </Text>
               </TouchableOpacity>
@@ -603,7 +603,7 @@ const styles = StyleSheet.create({
   cardTitle: { fontSize: 16, fontWeight: "700", color: "#0F172A" },
   cardSub: { fontSize: 12, color: "#64748B", marginTop: 2 },
   addBtn: {
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 8,
@@ -631,9 +631,9 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     backgroundColor: "#F1F5F9",
   },
-  filterChipActive: { backgroundColor: "#EFF6FF", borderWidth: 1, borderColor: "#1D4ED8" },
+  filterChipActive: { backgroundColor: "#EFF6FF", borderWidth: 1, borderColor: "#0B4F9C" },
   filterText: { fontSize: 12, color: "#475569", fontWeight: "600" },
-  filterTextActive: { color: "#1D4ED8" },
+  filterTextActive: { color: "#0B4F9C" },
   stateCard: {
     backgroundColor: "#FFFFFF",
     borderRadius: 14,
@@ -646,7 +646,7 @@ const styles = StyleSheet.create({
   stateText: { fontSize: 13, color: "#64748B" },
   errorText: { fontSize: 13, color: "#DC2626" },
   retryBtn: {
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 8,
@@ -702,9 +702,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#CBD5E1",
   },
-  catChipActive: { borderColor: "#1D4ED8", backgroundColor: "#EFF6FF" },
+  catChipActive: { borderColor: "#0B4F9C", backgroundColor: "#EFF6FF" },
   catChipText: { fontSize: 12, color: "#475569" },
-  catChipTextActive: { color: "#1D4ED8", fontWeight: "700" },
+  catChipTextActive: { color: "#0B4F9C", fontWeight: "700" },
   payRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   payChip: {
     paddingHorizontal: 12,
@@ -714,9 +714,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#CBD5E1",
   },
-  payChipActive: { borderColor: "#1D4ED8", backgroundColor: "#EFF6FF" },
+  payChipActive: { borderColor: "#0B4F9C", backgroundColor: "#EFF6FF" },
   payText: { fontSize: 12, color: "#475569", fontWeight: "600" },
-  payTextActive: { color: "#1D4ED8" },
+  payTextActive: { color: "#0B4F9C" },
   photoBtnRow: { flexDirection: "row", gap: 8 },
   photoBtn: {
     flex: 1,
@@ -746,7 +746,7 @@ const styles = StyleSheet.create({
   cancelBtnText: { color: "#1E293B", fontWeight: "700", fontSize: 13 },
   saveBtn: {
     flex: 2,
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingVertical: 12,
     borderRadius: 10,
     alignItems: "center",

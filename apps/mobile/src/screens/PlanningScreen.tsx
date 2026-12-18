@@ -248,7 +248,7 @@ export function PlanningScreen({
 
       {loading && (
         <View style={styles.stateCard}>
-          <ActivityIndicator size="small" color="#1D4ED8" />
+          <ActivityIndicator size="small" color="#0B4F9C" />
           <Text style={styles.stateText}>Memuat rencana anggaran...</Text>
         </View>
       )}
@@ -416,7 +416,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     alignItems: "center",
   },
-  helperBtnText: { fontSize: 12, fontWeight: "600", color: "#1D4ED8" },
+  helperBtnText: { fontSize: 12, fontWeight: "600", color: "#0B4F9C" },
   manageCatBtn: {
     backgroundColor: "#F8FAFC",
     borderWidth: 1,
@@ -438,7 +438,7 @@ const styles = StyleSheet.create({
   stateText: { fontSize: 13, color: "#64748B" },
   errorText: { fontSize: 13, color: "#DC2626" },
   retryBtn: {
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 8,
@@ -472,7 +472,7 @@ const styles = StyleSheet.create({
   saveRow: { flexDirection: "row", gap: 8, marginTop: 8 },
   saveMonthBtn: {
     flex: 1,
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingVertical: 11,
     borderRadius: 10,
     alignItems: "center",
@@ -507,9 +507,9 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     padding: 12,
   },
-  tplChipActive: { borderColor: "#1D4ED8", backgroundColor: "#EFF6FF" },
+  tplChipActive: { borderColor: "#0B4F9C", backgroundColor: "#EFF6FF" },
   tplTitle: { fontSize: 13, fontWeight: "700", color: "#0F172A" },
-  tplTitleActive: { color: "#1D4ED8" },
+  tplTitleActive: { color: "#0B4F9C" },
   tplSub: { fontSize: 12, color: "#64748B", marginTop: 2 },
   cancelBtn: {
     flex: 1,

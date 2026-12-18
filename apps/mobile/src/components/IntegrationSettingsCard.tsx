@@ -405,9 +405,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     backgroundColor: "#F8FAFC",
   },
-  modeChipActive: { borderColor: "#1D4ED8", backgroundColor: "#EFF6FF" },
+  modeChipActive: { borderColor: "#0B4F9C", backgroundColor: "#EFF6FF" },
   modeChipText: { fontSize: 12, fontWeight: "600", color: "#475569" },
-  modeChipTextActive: { color: "#1D4ED8" },
+  modeChipTextActive: { color: "#0B4F9C" },
   section: { gap: 6 },
   label: { fontSize: 12, fontWeight: "600", color: "#334155", marginTop: 6 },
   input: {
@@ -423,7 +423,7 @@ const styles = StyleSheet.create({
   helperText: { fontSize: 11, color: "#64748B" },
   actionRow: { flexDirection: "row", gap: 8, alignItems: "center", marginTop: 4 },
   primaryBtn: {
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingVertical: 11,
     paddingHorizontal: 14,
     borderRadius: 10,

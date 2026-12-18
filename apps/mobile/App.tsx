@@ -25,7 +25,6 @@ import { BrandLogo } from "./src/components/BrandLogo";
 import { FeatureIcon, type FeatureIconName } from "./src/components/FeatureIcon";
 import { getDatabase, getSyncMeta } from "./src/db/database";
 import { getSyncStats, runFullSync } from "./src/db/syncService";
-import { translations } from "./src/i18n/translations";
 import { BestPracticeScreen } from "./src/screens/BestPracticeScreen";
 import { MonitoringScreen } from "./src/screens/MonitoringScreen";
 import { PlanningScreen } from "./src/screens/PlanningScreen";
@@ -165,7 +164,7 @@ export default function App() {
           <StatusBar style="dark" />
           <View style={styles.lockCard}>
             <View style={styles.lockLogoWrap}>
-              <BrandLogo />
+              <BrandLogo height={60} />
             </View>
             <View style={styles.lockTitleRow}>
               <FeatureIcon name="security" size={18} color={colors.primary} />
@@ -198,8 +197,7 @@ export default function App() {
       <View style={styles.header}>
         <View style={styles.headerTopRow}>
           <View style={styles.brandCol}>
-            <BrandLogo />
-            <Text style={styles.subtitle}>{translations.id.tagline}</Text>
+            <BrandLogo height={50} />
           </View>
           <TouchableOpacity
             style={[styles.syncButton, syncing && styles.syncButtonDisabled]}
@@ -309,12 +307,6 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   brandCol: { flex: 1 },
-  subtitle: {
-    fontSize: 11,
-    fontFamily: typography.family.regular,
-    color: colors.muted,
-    marginTop: 2,
-  },
   syncButton: {
     backgroundColor: colors.primary,
     paddingHorizontal: 12,
@@ -350,7 +342,7 @@ const styles = StyleSheet.create({
   syncFeedback: {
     fontSize: 11,
     fontFamily: typography.family.regular,
-    color: colors.secondary,
+    color: colors.primary,
     marginTop: 4,
   },
   content: { padding: 16, gap: 12 },

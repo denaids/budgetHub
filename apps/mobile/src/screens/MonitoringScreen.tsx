@@ -142,7 +142,7 @@ export function MonitoringScreen({ refreshTrigger }: MonitoringScreenProps) {
 
       {loading && (
         <View style={styles.stateCard}>
-          <ActivityIndicator size="small" color="#1D4ED8" />
+          <ActivityIndicator size="small" color="#0B4F9C" />
           <Text style={styles.stateText}>Menghitung realisasi dari Local...</Text>
         </View>
       )}
@@ -286,9 +286,9 @@ const styles = StyleSheet.create({
     backgroundColor: "#F1F5F9",
     alignItems: "center",
   },
-  modeChipActive: { backgroundColor: "#EFF6FF", borderWidth: 1, borderColor: "#1D4ED8" },
+  modeChipActive: { backgroundColor: "#EFF6FF", borderWidth: 1, borderColor: "#0B4F9C" },
   modeText: { fontSize: 12, fontWeight: "600", color: "#64748B" },
-  modeTextActive: { color: "#1D4ED8" },
+  modeTextActive: { color: "#0B4F9C" },
   periodNav: {
     flexDirection: "row",
     alignItems: "center",
@@ -316,7 +316,7 @@ const styles = StyleSheet.create({
   stateText: { fontSize: 13, color: "#64748B" },
   errorText: { fontSize: 13, color: "#DC2626", textAlign: "center" },
   retryBtn: {
-    backgroundColor: "#1D4ED8",
+    backgroundColor: "#0B4F9C",
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 8,

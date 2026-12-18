@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "budgetHub Family",
+    "name": "Budget Hub Family",
     "slug": "budget-hub",
     "scheme": [
       "budgethub",
@@ -13,7 +13,7 @@
     "splash": {
       "image": "./assets/brand/adaptive-icon-foreground.png",
       "resizeMode": "contain",
-      "backgroundColor": "#EAF2FC"
+      "backgroundColor": "#F8FAFC"
     },
     "ios": {
       "supportsTablet": true,
@@ -23,7 +23,7 @@
       "package": "com.family.budgethub",
       "adaptiveIcon": {
         "foregroundImage": "./assets/brand/adaptive-icon-foreground.png",
-        "backgroundColor": "#EAF2FC"
+        "backgroundColor": "#FFFFFF"
       }
     },
     "web": {
@@ -35,7 +35,7 @@
         "expo-splash-screen",
         {
           "image": "./assets/brand/adaptive-icon-foreground.png",
-          "backgroundColor": "#EAF2FC",
+          "backgroundColor": "#F8FAFC",
           "imageWidth": 200
         }
       ],

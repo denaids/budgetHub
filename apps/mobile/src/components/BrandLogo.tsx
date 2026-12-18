@@ -1,6 +1,8 @@
 import React from "react";
-import LogoHorizontal from "../../assets/brand/logo-horizontal.svg";
-import LogoSymbol from "../../assets/brand/logo-symbol.svg";
+import { Image } from "react-native";
+
+const logoHorizontal = require("../../assets/brand/logo-horizontal.png");
+const logoSymbol = require("../../assets/brand/logo-symbol.png");
 
 type Props = {
   compact?: boolean;
@@ -10,7 +12,28 @@ type Props = {
 
 export function BrandLogo({ compact = false, width, height }: Props) {
   if (compact) {
-    return <LogoSymbol width={width ?? 36} height={height ?? 36} />;
+    const w = width ?? 40;
+    const h = height ?? 40;
+    return (
+      <Image
+        source={logoSymbol}
+        style={{ width: w, height: h }}
+        resizeMode="contain"
+        accessibilityLabel="Budget Hub Family"
+      />
+    );
   }
-  return <LogoHorizontal width={width ?? 172} height={height ?? 36} />;
+
+  // Rasio asli logo-horizontal.png ~ 3.05 : 1 (1184 x 388)
+  const h = height ?? 52;
+  const w = width ?? Math.round(h * 3.05);
+
+  return (
+    <Image
+      source={logoHorizontal}
+      style={{ width: w, height: h }}
+      resizeMode="contain"
+      accessibilityLabel="Budget Hub Family - Plan. Track. Grow."
+    />
+  );
 }

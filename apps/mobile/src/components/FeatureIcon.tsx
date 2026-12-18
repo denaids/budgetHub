@@ -48,7 +48,7 @@ interface FeatureIconProps {
   color?: string;
 }
 
-export function FeatureIcon({ name, size = 20, color = "#104B91" }: FeatureIconProps) {
+export function FeatureIcon({ name, size = 20, color = "#0B4F9C" }: FeatureIconProps) {
   const Icon = ICON_MAP[name];
   return <Icon width={size} height={size} color={color} stroke={color} />;
 }

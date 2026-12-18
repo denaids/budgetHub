@@ -154,11 +154,11 @@ const styles = StyleSheet.create({
     backgroundColor: "#F8FAFC",
   },
   templateChipActive: {
-    borderColor: "#1D4ED8",
+    borderColor: "#0B4F9C",
     backgroundColor: "#EFF6FF",
   },
   templateChipTitle: { fontSize: 13, fontWeight: "700", color: "#1E293B" },
-  templateChipTitleActive: { color: "#1D4ED8" },
+  templateChipTitleActive: { color: "#0B4F9C" },
   templateChipSubtitle: { fontSize: 12, color: "#64748B", marginTop: 2 },
   recommendedNote: {
     fontSize: 12,
