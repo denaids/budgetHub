@@ -15,8 +15,10 @@ dist/
 build/
 .expo/
 web-build/
-android/
-ios/
+/android/
+/ios/
+apps/mobile/android/
+apps/mobile/ios/
 
 # Logs & Cache
 *.log
