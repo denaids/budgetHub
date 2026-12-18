@@ -105,7 +105,10 @@ export async function getIntegrationConfig(): Promise<IntegrationConfig> {
     googleUserEmail: googleUserEmail ?? "",
     geminiApiKey:
       geminiApiKey || process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim() || "",
-    geminiModel: geminiModel || "gemini-2.5-flash",
+    geminiModel:
+      !geminiModel || geminiModel === "gemini-2.5-flash" || geminiModel === "gemini-2.5-pro"
+        ? "gemini-3.5-flash-lite"
+        : geminiModel,
     backendApiUrl: backendApiUrl || "",
     backendApiSecret: backendApiSecret || "",
   };
@@ -132,7 +135,9 @@ export async function saveIntegrationConfig(
     tasks.push(setSyncMeta(KEYS.GOOGLE_USER_EMAIL, patch.googleUserEmail.trim()));
   }
   if (patch.geminiModel !== undefined) {
-    tasks.push(setSyncMeta(KEYS.GEMINI_MODEL, patch.geminiModel.trim() || "gemini-2.5-flash"));
+    tasks.push(
+      setSyncMeta(KEYS.GEMINI_MODEL, patch.geminiModel.trim() || "gemini-3.5-flash-lite")
+    );
   }
   if (patch.backendApiUrl !== undefined) {
     tasks.push(setSyncMeta(KEYS.BACKEND_API_URL, patch.backendApiUrl.trim()));

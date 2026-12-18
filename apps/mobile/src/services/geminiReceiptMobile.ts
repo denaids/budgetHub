@@ -1,6 +1,55 @@
 import { ParsedReceiptSchema, type Category, type ParsedReceipt } from "@budget-hub/shared";
 import { File } from "expo-file-system";
-import { getIntegrationConfig } from "./integrationConfig";
+import { getIntegrationConfig, saveIntegrationConfig } from "./integrationConfig";
+
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+
+async function callGeminiGenerateContent(params: {
+  apiKey: string;
+  model: string;
+  prompt: string;
+  mimeType: string;
+  base64Data: string;
+}): Promise<Response> {
+  const cleanModel = params.model.replace(/^models\//, "").trim() || DEFAULT_GEMINI_MODEL;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: params.prompt },
+            {
+              inlineData: {
+                mimeType: params.mimeType,
+                data: params.base64Data,
+              },
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: "application/json",
+      },
+    }),
+  });
+}
+
+function extractSuggestedFallbackModel(errText: string, attemptedModel: string): string | null {
+  // Ekstrak rekomendasi model dari pesan 404 Google (mis. "use models/gemini-3.5-flash-lite")
+  const match = errText.match(/use\s+models\/(gemini-[a-zA-Z0-9._-]+)/i);
+  if (match?.[1] && match[1] !== attemptedModel) {
+    return match[1];
+  }
+  if (attemptedModel !== DEFAULT_GEMINI_MODEL) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  return null;
+}
 
 export async function parseReceiptImageMobile(params: {
   localUri: string;
@@ -39,32 +88,33 @@ export async function parseReceiptImageMobile(params: {
     .filter(Boolean)
     .join("\n");
 
-  const model = cfg.geminiModel || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`;
-
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { text: prompt },
-            {
-              inlineData: {
-                mimeType,
-                data: base64Data,
-              },
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        responseMimeType: "application/json",
-      },
-    }),
+  const primaryModel = cfg.geminiModel || DEFAULT_GEMINI_MODEL;
+  let res = await callGeminiGenerateContent({
+    apiKey: cfg.geminiApiKey,
+    model: primaryModel,
+    prompt,
+    mimeType,
+    base64Data,
   });
+
+  if (res.status === 404) {
+    const errText = await res.text();
+    const fallbackModel = extractSuggestedFallbackModel(errText, primaryModel);
+    if (fallbackModel) {
+      res = await callGeminiGenerateContent({
+        apiKey: cfg.geminiApiKey,
+        model: fallbackModel,
+        prompt,
+        mimeType,
+        base64Data,
+      });
+      if (res.ok) {
+        await saveIntegrationConfig({ geminiModel: fallbackModel });
+      }
+    } else {
+      throw new Error(`Gemini API (404): ${errText}`);
+    }
+  }
 
   if (!res.ok) {
     const errText = await res.text();
@@ -75,7 +125,12 @@ export async function parseReceiptImageMobile(params: {
     candidates?: { content?: { parts?: { text?: string }[] } }[];
   };
 
-  const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "{}";
+  const rawText = (json.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
   const parsedJson = JSON.parse(rawText);
   return ParsedReceiptSchema.parse(parsedJson);
 }

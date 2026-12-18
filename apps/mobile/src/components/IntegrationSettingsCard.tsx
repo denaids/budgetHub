@@ -26,7 +26,7 @@ import {
   type IntegrationMode,
 } from "../services/integrationConfig";
 
-const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro"];
+const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
 
 export function IntegrationSettingsCard() {
   const [mode, setMode] = useState<IntegrationMode>("standalone");
@@ -35,7 +35,7 @@ export function IntegrationSettingsCard() {
   const [googleDriveFolderId, setGoogleDriveFolderId] = useState("");
   const [googleUserEmail, setGoogleUserEmail] = useState("");
   const [geminiApiKey, setGeminiApiKey] = useState("");
-  const [geminiModel, setGeminiModel] = useState("gemini-2.5-flash");
+  const [geminiModel, setGeminiModel] = useState("gemini-3.5-flash-lite");
   const [backendApiUrl, setBackendApiUrl] = useState("");
   const [backendApiSecret, setBackendApiSecret] = useState("");
 
@@ -334,6 +334,14 @@ export function IntegrationSettingsCard() {
               );
             })}
           </View>
+          <TextInput
+            style={styles.input}
+            value={geminiModel}
+            onChangeText={setGeminiModel}
+            placeholder="gemini-3.5-flash-lite"
+            placeholderTextColor="#94A3B8"
+            autoCapitalize="none"
+          />
         </View>
       ) : (
         <View style={styles.section}>
