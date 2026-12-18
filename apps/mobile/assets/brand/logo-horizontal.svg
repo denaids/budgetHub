@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 250">
+<g transform="translate(10 15)">
+<path d="M18 100 L110 25 L202 100" fill="none" stroke="#104B91" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M42 92 V178 H178 V92" fill="none" stroke="#104B91" stroke-width="15" stroke-linejoin="round"/>
+<rect x="91" y="72" width="18" height="18" rx="4" fill="#2695E8"/><rect x="116" y="72" width="18" height="18" rx="4" fill="#2695E8"/>
+<circle cx="78" cy="119" r="18" fill="#104B91"/><circle cx="121" cy="111" r="20" fill="#104B91"/><circle cx="161" cy="119" r="18" fill="#104B91"/>
+<path d="M49 174 Q55 137 79 137 Q103 137 108 174Z M89 178 Q94 130 121 130 Q148 130 153 178Z M134 174 Q139 137 162 137 Q185 137 191 174Z" fill="#104B91"/>
+<path d="M8 174 Q105 253 211 171 Q193 230 111 238 Q35 228 8 174Z" fill="#43BD62"/>
+</g>
+<text x="245" y="115" font-family="Arial,sans-serif" font-size="76" font-weight="700" fill="#104B91">budget<tspan fill="#2695E8">Hub</tspan></text>
+<text x="330" y="190" font-family="Arial,sans-serif" font-size="70" font-weight="700" font-style="italic" fill="#43BD62">Family</text>
+<path d="M335 210 Q430 236 525 208" stroke="#FFBD35" stroke-width="7" fill="none" stroke-linecap="round"/>
+</svg>

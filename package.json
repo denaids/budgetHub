@@ -1,0 +1,25 @@
+{
+  "name": "budget-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Family Budget Monitoring Hub (Android/iOS, Telegram Bot, Google Sheets & Google Drive)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:api": "npm --workspace=@budget-hub/api run dev",
+    "dev:mobile": "npm --workspace=@budget-hub/mobile run start",
+    "setup:sheets": "npm --workspace=@budget-hub/api run setup:sheets",
+    "build:shared": "npm --workspace=@budget-hub/shared run build",
+    "build:api": "npm --workspace=@budget-hub/api run build",
+    "typecheck": "npm --workspace=@budget-hub/shared run typecheck && npm --workspace=@budget-hub/api run typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "overrides": {
+    "react": "19.3.0",
+    "react-native": "0.88.2"
+  }
+}

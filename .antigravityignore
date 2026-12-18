@@ -1,0 +1,33 @@
+# Heavy directories & build outputs
+node_modules/
+dist/
+build/
+.next/
+.expo/
+android/
+ios/
+coverage/
+
+# Lockfiles
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Logs & caches
+*.log
+*.tsbuildinfo
+.cache/
+
+# Binary media & databases
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.ico
+*.mp4
+*.mov
+*.mp3
+*.pdf
+*.db
+*.sqlite

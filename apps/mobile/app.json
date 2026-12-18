@@ -1,0 +1,49 @@
+{
+  "expo": {
+    "name": "budgetHub Family",
+    "slug": "budget-hub",
+    "scheme": "budgethub",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "icon": "./assets/brand/app-icon-1024.png",
+    "splash": {
+      "image": "./assets/brand/adaptive-icon-foreground.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#EAF2FC"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.family.budgethub"
+    },
+    "android": {
+      "package": "com.family.budgethub",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/brand/adaptive-icon-foreground.png",
+        "backgroundColor": "#EAF2FC"
+      }
+    },
+    "web": {
+      "favicon": "./assets/brand/favicon-192.png"
+    },
+    "plugins": [
+      "expo-font",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/brand/adaptive-icon-foreground.png",
+          "backgroundColor": "#EAF2FC",
+          "imageWidth": 200
+        }
+      ],
+      "react-native-bootsplash",
+      "expo-web-browser",
+      "expo-secure-store"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "6469cee2-8ec2-47b6-95c2-0ee0247c5c33"
+      }
+    }
+  }
+}
