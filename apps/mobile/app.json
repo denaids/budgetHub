@@ -2,7 +2,10 @@
   "expo": {
     "name": "budgetHub Family",
     "slug": "budget-hub",
-    "scheme": "budgethub",
+    "scheme": [
+      "budgethub",
+      "com.family.budgethub"
+    ],
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",

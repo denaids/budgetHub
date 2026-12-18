@@ -24,8 +24,7 @@ export const GOOGLE_OAUTH_SCOPES = [
 
 export function getGoogleRedirectUri(): string {
   return AuthSession.makeRedirectUri({
-    scheme: "budgethub",
-    path: "oauthredirect",
+    native: "com.family.budgethub:/oauthredirect",
   });
 }
 
