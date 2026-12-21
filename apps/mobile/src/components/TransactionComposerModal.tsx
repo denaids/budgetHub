@@ -1,5 +1,7 @@
 import {
+  buildOcrRecommendedNote,
   isSavingsBudgetCategory,
+  normalizeOcrPaymentMethod,
   type Account,
   type OcrDraftItem,
   type V2Category,
@@ -248,11 +250,10 @@ export function TransactionComposerModal({
     try {
       const result = await defaultReceiptExtractionProvider.extractReceiptDraft({
         localUri: uri,
+        categories: filteredCategories,
       });
 
       setSource("ocr");
-      // Populate draft fields WITHOUT silently guessing account or category!
-      setCategoryId("");
       if (result.draft.total !== null) {
         setAmountInput(String(result.draft.total));
       }
@@ -262,12 +263,46 @@ export function TransactionComposerModal({
       if (result.draft.transactionDate) {
         setTxDate(result.draft.transactionDate);
       }
-      if (result.draft.notes.length > 0) {
-        setNote(result.draft.notes.join("; "));
+
+      // 1. Auto-fill recommended summary note when items/summary exist on receipt
+      const recommendedNote = buildOcrRecommendedNote(result.draft);
+      if (recommendedNote) {
+        setNote(recommendedNote);
       }
 
+      // 2. Auto-fill recommended category if Gemini matched one of user's active categories
+      const rawCat = result.draft.suggestedCategoryId?.trim() || "";
+      if (rawCat) {
+        const matchedCat = filteredCategories.find(
+          (c) =>
+            c.id === rawCat ||
+            c.id.endsWith(`-${rawCat}`) ||
+            c.name.toLowerCase() === rawCat.toLowerCase()
+        );
+        if (matchedCat) {
+          setCategoryId(matchedCat.id);
+        }
+      }
+
+      // 3. Auto-fill payment method (& matching wallet/account) ONLY if printed on receipt
+      const normalizedPm = normalizeOcrPaymentMethod(result.draft.paymentMethod);
+      if (normalizedPm) {
+        setPaymentMethod(normalizedPm);
+        const preferredAccType =
+          normalizedPm === "QRIS"
+            ? "ewallet"
+            : normalizedPm === "CASH"
+              ? "cash"
+              : "bank";
+        const matchedAcc = accounts.find((a) => a.type === preferredAccType);
+        if (matchedAcc) {
+          setAccountId(matchedAcc.id);
+        }
+      }
+
+      const extraUncertainties = result.draft.notes.filter(Boolean);
       setOcrReviewBanner({
-        warnings: result.warnings,
+        warnings: [...result.warnings, ...extraUncertainties],
         missingFields: result.missingFields,
         items: result.draft.items,
       });

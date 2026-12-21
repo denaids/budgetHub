@@ -937,9 +937,92 @@ export const OcrReceiptDraftSchema = z.object({
   total: PositiveRupiahSchema.max(MAX_REASONABLE_RECEIPT_IDR).nullable().default(null),
   items: z.array(OcrDraftItemSchema).default([]),
   paymentMethod: z.string().nullable().default(null),
+  suggestedCategoryId: z.string().nullable().default(null),
+  summaryNote: z.string().nullable().default(null),
   notes: z.array(z.string()).default([]),
 });
 export type OcrReceiptDraft = z.infer<typeof OcrReceiptDraftSchema>;
+
+export type NormalizedPaymentMethod = "CASH" | "QRIS" | "DEBIT" | "TRANSFER" | "CC";
+
+/**
+ * Maps raw payment method text printed on Indonesian receipts to a standard payment chip,
+ * or returns null when the receipt does not specify payment method information.
+ */
+export function normalizeOcrPaymentMethod(
+  raw: string | null | undefined
+): NormalizedPaymentMethod | null {
+  if (!raw) return null;
+  const upper = raw.trim().toUpperCase();
+  if (!upper || upper === "NULL" || upper === "UNKNOWN" || upper === "-") {
+    return null;
+  }
+  if (
+    upper.includes("QRIS") ||
+    upper.includes("GOPAY") ||
+    upper.includes("OVO") ||
+    upper.includes("DANA") ||
+    upper.includes("SHOPEEPAY") ||
+    upper.includes("LINKAJA") ||
+    upper.includes("EWALLET") ||
+    upper.includes("E-WALLET")
+  ) {
+    return "QRIS";
+  }
+  if (
+    upper === "CC" ||
+    upper.includes("KREDIT") ||
+    upper.includes("CREDIT") ||
+    upper.includes("VISA") ||
+    upper.includes("MASTERCARD") ||
+    upper.includes("JCB") ||
+    upper.includes("AMEX")
+  ) {
+    return "CC";
+  }
+  if (
+    upper.includes("DEBIT") ||
+    upper.includes("FLAZZ") ||
+    upper.includes("EMONEY") ||
+    upper.includes("E-MONEY") ||
+    upper.includes("BRIZZI") ||
+    upper.includes("EDC")
+  ) {
+    return "DEBIT";
+  }
+  if (
+    upper.includes("TRANSFER") ||
+    upper.includes("BI-FAST") ||
+    upper.includes("BIFAST") ||
+    upper.includes("VIRTUAL ACCOUNT") ||
+    upper === "VA" ||
+    upper.includes("MBANKING") ||
+    upper.includes("M-BANKING")
+  ) {
+    return "TRANSFER";
+  }
+  if (upper.includes("CASH") || upper.includes("TUNAI")) {
+    return "CASH";
+  }
+  return null;
+}
+
+/**
+ * Builds a concise Bahasa Indonesia note recommendation from OCR summaryNote or extracted items.
+ */
+export function buildOcrRecommendedNote(
+  draft: Pick<OcrReceiptDraft, "summaryNote" | "items">
+): string {
+  if (draft.summaryNote && draft.summaryNote.trim()) {
+    return draft.summaryNote.trim();
+  }
+  const names = draft.items.map((it) => it.name.trim()).filter(Boolean);
+  if (names.length === 0) return "";
+  if (names.length === 1) return `Belanja ${names[0]}`;
+  if (names.length === 2) return `Belanja ${names[0]} dan ${names[1]}`;
+  const head = names.slice(0, 2).join(", ");
+  return `Belanja ${head} (+${names.length - 2} item lainnya)`;
+}
 
 export interface ValidatedOcrDraftResult {
   draft: OcrReceiptDraft;

@@ -4,6 +4,7 @@ import {
   PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
   SavingsGoalSchema,
   V2TransactionSchema,
+  buildOcrRecommendedNote,
   calculateAccountBalances,
   calculateCategoryBudgetProgress,
   calculateConsolidatedOverview,
@@ -12,6 +13,7 @@ import {
   computeRetryBackoffMs,
   detectSyncConflict,
   generateUuid,
+  normalizeOcrPaymentMethod,
   shouldEnqueueForWorkspace,
   toIntegerRupiah,
   validateOcrDraft,
@@ -520,5 +522,34 @@ describe("Financial Domain Invariants", () => {
     assert.equal(overview.consolidated_external_income, 20_000_000);
     assert.equal(overview.consolidated_external_expense, 6_000_000);
     assert.equal(overview.consolidated_net_cashflow, 14_000_000);
+  });
+
+  it("extracts OCR recommendations for category, summary note, and normalized payment method", () => {
+    assert.equal(normalizeOcrPaymentMethod("TUNAI"), "CASH");
+    assert.equal(normalizeOcrPaymentMethod("GoPay QRIS"), "QRIS");
+    assert.equal(normalizeOcrPaymentMethod("BCA DEBIT"), "DEBIT");
+    assert.equal(normalizeOcrPaymentMethod("VISA CREDIT"), "CC");
+    assert.equal(normalizeOcrPaymentMethod("BI-FAST Transfer"), "TRANSFER");
+    assert.equal(normalizeOcrPaymentMethod(null), null);
+    assert.equal(normalizeOcrPaymentMethod("UNKNOWN"), null);
+
+    const parsed = validateOcrDraft({
+      merchant: "Alfamart Taman Malaka S",
+      transactionDate: "2026-12-15",
+      total: 24_500,
+      paymentMethod: "TUNAI",
+      suggestedCategoryId: "ws-family-default-CAT-POKOK-01",
+      summaryNote: null,
+      items: [
+        { name: "Alfa Lgtr Mec", quantity: 1, unitPrice: 15_000, lineTotal: 15_000 },
+        { name: "Pocari Swt500ml", quantity: 1, unitPrice: 9_500, lineTotal: 9_500 },
+      ],
+    });
+
+    assert.equal(parsed.draft.suggestedCategoryId, "ws-family-default-CAT-POKOK-01");
+    assert.equal(
+      buildOcrRecommendedNote(parsed.draft),
+      "Belanja Alfa Lgtr Mec dan Pocari Swt500ml"
+    );
   });
 });

@@ -61,6 +61,7 @@ export interface ReceiptExtractionProvider {
   extractReceiptDraft(params: {
     localUri: string;
     mimeType?: string;
+    categories?: ReadonlyArray<Pick<V2Category, "id" | "name" | "group_name" | "type">>;
     userHint?: string;
   }): Promise<ValidatedOcrDraftResult>;
 }
