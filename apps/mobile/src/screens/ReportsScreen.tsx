@@ -2,6 +2,7 @@ import {
   calculateAccountBalances,
   calculatePeriodCashflow,
   type AccountBalanceSummary,
+  type ConsolidatedLocalOverview,
   type PeriodCashflowSummary,
   type Workspace,
 } from "@budget-hub/shared";
@@ -14,6 +15,7 @@ import {
   View,
 } from "react-native";
 import {
+  getConsolidatedLocalOverview,
   getMonthDateBounds,
   listAccounts,
   listV2Categories,
@@ -53,6 +55,7 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
   const [loading, setLoading] = useState(true);
 
   const [cashflow, setCashflow] = useState<PeriodCashflowSummary | null>(null);
+  const [consolidated, setConsolidated] = useState<ConsolidatedLocalOverview | null>(null);
   const [categoryBreakdown, setCategoryBreakdown] = useState<
     Array<{ id: string; name: string; amount: number; pct: number }>
   >([]);
@@ -64,11 +67,13 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
   const loadReports = useCallback(async () => {
     setLoading(true);
     try {
-      const [accounts, categories, allTxs] = await Promise.all([
+      const [accounts, categories, allTxs, combinedOverview] = await Promise.all([
         listAccounts(workspace.id, false),
         listV2Categories(workspace.id, true),
         listV2Transactions({ workspaceId: workspace.id, status: "posted" }),
+        getConsolidatedLocalOverview({ year, month }),
       ]);
+      setConsolidated(combinedOverview);
 
       const { startDate, endDate } = getMonthDateBounds(year, month);
       const cf = calculatePeriodCashflow(allTxs, startDate, endDate);
@@ -161,6 +166,58 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
         </View>
       ) : (
         <>
+          {/* Consolidated Personal + Family Wealth & Deduplicated Cashflow (Device Local) */}
+          {consolidated && (
+            <View style={[styles.card, { borderColor: "#99F6E4", backgroundColor: "#F0FDFA" }]}>
+              <Text style={[styles.sectionTitle, { color: "#0F766E" }]}>
+                Ringkasan Gabungan Pribadi + Keluarga (Lokal di HP)
+              </Text>
+              <View style={styles.rowBetween}>
+                <Text style={styles.catName}>Total Kekayaan Gabungan</Text>
+                <Text style={[styles.val, { color: "#0F766E" }]}>
+                  {formatRp(consolidated.combined_balance)}
+                </Text>
+              </View>
+              <View style={styles.row}>
+                <View style={[styles.box, { backgroundColor: colors.white }]}>
+                  <Text style={styles.label}>Saldo Pribadi</Text>
+                  <Text style={[styles.val, { color: colors.text }]}>
+                    {formatRp(consolidated.personal_balance)}
+                  </Text>
+                </View>
+                <View style={[styles.box, { backgroundColor: colors.white }]}>
+                  <Text style={styles.label}>Saldo Keluarga</Text>
+                  <Text style={[styles.val, { color: colors.primary }]}>
+                    {formatRp(consolidated.family_balance)}
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.rowBetween}>
+                <Text style={styles.sub}>
+                  Arus Kas Eksternal Gabungan (Masuk {formatRp(consolidated.consolidated_external_income)} • Keluar {formatRp(consolidated.consolidated_external_expense)})
+                </Text>
+                <Text
+                  style={[
+                    styles.catVal,
+                    {
+                      color:
+                        consolidated.consolidated_net_cashflow >= 0
+                          ? "#15803D"
+                          : "#DC2626",
+                    },
+                  ]}
+                >
+                  {formatRp(consolidated.consolidated_net_cashflow)}
+                </Text>
+              </View>
+              {consolidated.inter_workspace_contribution > 0 && (
+                <Text style={styles.sub}>
+                  *Setoran internal Pribadi → Kas Keluarga ({formatRp(consolidated.inter_workspace_contribution)}) otomatis dideduplikasi agar tidak dihitung ganda.
+                </Text>
+              )}
+            </View>
+          )}
+
           {/* Income vs Expense */}
           {cashflow && (
             <View style={styles.card}>

@@ -2,6 +2,8 @@ import {
   AccountSchema,
   BudgetLineSchema,
   MonthlyBudgetSchema,
+  PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
+  PERSONAL_TO_FAMILY_SHARED_TAG,
   SavingsGoalSchema,
   V2CategorySchema,
   V2TransactionSchema,
@@ -9,6 +11,7 @@ import {
   WorkspaceSchema,
   calculateAccountBalances,
   calculateCategoryBudgetProgress,
+  calculateConsolidatedOverview,
   calculatePeriodCashflow,
   generateUuid,
   shouldEnqueueForWorkspace,
@@ -18,6 +21,7 @@ import {
   type AccountType,
   type BudgetLine,
   type CategoryBudgetProgressItem,
+  type ConsolidatedLocalOverview,
   type MonthlyBudget,
   type PeriodCashflowSummary,
   type ReceiptRecord,
@@ -1654,3 +1658,356 @@ export async function listArchivedSemesterRevisions(): Promise<ArchivedRevisionI
 }
 
 export { FAMILY_WORKSPACE_ID, PERSONAL_WORKSPACE_ID };
+
+// ---------------------------------------------------------------------------
+// 7. Personal <-> Family Explicit Bridge & Consolidated Local Overview
+// ---------------------------------------------------------------------------
+
+/**
+ * Computes device-local consolidated net worth & deduplicated monthly cashflow
+ * across Personal and Family workspaces. Read-only local query; never synced.
+ */
+export async function getConsolidatedLocalOverview(params: {
+  year: number;
+  month: number;
+}): Promise<ConsolidatedLocalOverview> {
+  const db = await getDatabase();
+  const { startDate, endDate } = getMonthDateBounds(params.year, params.month);
+
+  const [personalAccounts, familyAccounts, personalTxRows, familyTxRows] =
+    await Promise.all([
+      listAccounts(PERSONAL_WORKSPACE_ID, false),
+      listAccounts(FAMILY_WORKSPACE_ID, false),
+      db.getAllAsync<V2Transaction>(
+        "SELECT * FROM transactions WHERE workspace_id = ? AND deleted_at IS NULL AND status = 'posted'",
+        [PERSONAL_WORKSPACE_ID]
+      ),
+      db.getAllAsync<V2Transaction>(
+        "SELECT * FROM transactions WHERE workspace_id = ? AND deleted_at IS NULL AND status = 'posted'",
+        [FAMILY_WORKSPACE_ID]
+      ),
+    ]);
+
+  const personalTransactions = personalTxRows.map((t) =>
+    V2TransactionSchema.parse({ ...t, amount: toIntegerRupiah(t.amount) })
+  );
+  const familyTransactions = familyTxRows.map((t) =>
+    V2TransactionSchema.parse({ ...t, amount: toIntegerRupiah(t.amount) })
+  );
+
+  return calculateConsolidatedOverview({
+    personalAccounts,
+    personalTransactions,
+    familyAccounts,
+    familyTransactions,
+    startDate,
+    endDate,
+  });
+}
+
+/**
+ * Feature 1 (FR-WS-05): Explicit atomic contribution from a Personal account into a Family account.
+ * - Deducts Personal account via a private local expense (NEVER enters Family sync queue).
+ * - Credits Family account via a Family income record (enqueued for Family Sheets sync).
+ */
+export async function contributePersonalToFamily(params: {
+  personalAccountId: string;
+  familyAccountId: string;
+  amount: number;
+  transactionDate: string;
+  contributorName?: string;
+  payerUserId?: string | null;
+  note?: string;
+}): Promise<{ personalTxId: string; familyTxId: string }> {
+  const intAmount = toIntegerRupiah(params.amount);
+  if (intAmount <= 0) {
+    throw new Error("Nominal setoran ke Kas Keluarga harus lebih dari 0.");
+  }
+
+  const db = await getDatabase();
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const personalContribCatId = `${PERSONAL_WORKSPACE_ID}-CAT-FAMILY-CONTRIB`;
+  const familyContribCatId = `${FAMILY_WORKSPACE_ID}-CAT-MEMBER-CONTRIB`;
+
+  const personalTxId = generateUuid();
+  const familyTxId = generateUuid();
+  const cleanNote = (params.note ?? "").trim() || "Setoran Kas Keluarga";
+  const contributorLabel =
+    (params.contributorName ?? "").trim() || user.display_name || "Anggota Keluarga";
+
+  await db.withTransactionAsync(async () => {
+    // 1. Ensure Personal expense category exists (strictly local, no sync)
+    await db.runAsync(
+      `INSERT OR IGNORE INTO categories (
+        id, workspace_id, group_name, name, type, parent_id, icon, color,
+        is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, 'Keluarga & Rumah Tangga', 'Kontribusi Kas Keluarga', 'expense', NULL, 'family', NULL, 1, 0, ?, ?, 1, ?, NULL)`,
+      [personalContribCatId, PERSONAL_WORKSPACE_ID, now, now, deviceId]
+    );
+
+    // 2. Ensure Family income category exists (enqueue category if newly created)
+    const existingFamCat = await db.getFirstAsync<{ id: string }>(
+      "SELECT id FROM categories WHERE id = ?",
+      [familyContribCatId]
+    );
+    if (!existingFamCat) {
+      const famCat = V2CategorySchema.parse({
+        id: familyContribCatId,
+        workspace_id: FAMILY_WORKSPACE_ID,
+        group_name: "Pemasukan",
+        name: "Iuran & Setoran Anggota",
+        type: "income",
+        parent_id: null,
+        icon: "wallet",
+        color: null,
+        is_system: true,
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        origin_device_id: deviceId,
+        deleted_at: null,
+      });
+      await db.runAsync(
+        `INSERT INTO categories (
+          id, workspace_id, group_name, name, type, parent_id, icon, color,
+          is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 1, 0, ?, ?, 1, ?, NULL)`,
+        [
+          famCat.id,
+          famCat.workspace_id,
+          famCat.group_name,
+          famCat.name,
+          famCat.type,
+          famCat.icon,
+          now,
+          now,
+          deviceId,
+        ]
+      );
+      await enqueueFamilySyncEventInTx({
+        workspaceId: FAMILY_WORKSPACE_ID,
+        workspaceType: "family",
+        entityType: "category",
+        entityId: famCat.id,
+        operation: "upsert",
+        revision: 1,
+        baseRevision: 0,
+        payload: famCat,
+        now,
+      });
+    }
+
+    // 3. Create Personal Expense (NEVER enters sync_queue_v2!)
+    const personalTx = V2TransactionSchema.parse({
+      id: personalTxId,
+      workspace_id: PERSONAL_WORKSPACE_ID,
+      type: "expense",
+      account_id: params.personalAccountId,
+      destination_account_id: null,
+      category_id: personalContribCatId,
+      savings_goal_id: null,
+      amount: intAmount,
+      transaction_date: params.transactionDate,
+      merchant: "Kas Keluarga",
+      note: `${cleanNote} ${PERSONAL_TO_FAMILY_CONTRIBUTION_TAG}`,
+      payment_method: "TRANSFER",
+      payer_user_id: null,
+      beneficiary_user_id: null,
+      source: "manual",
+      status: "posted",
+      created_by_user_id: user.id,
+      created_at: now,
+      updated_at: now,
+      revision: 1,
+      origin_device_id: deviceId,
+      deleted_at: null,
+    });
+
+    await db.runAsync(
+      `INSERT INTO transactions (
+        id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
+        amount, transaction_date, merchant, note, payment_method,
+        payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, 'manual', 'posted', ?, ?, ?, 1, ?, NULL)`,
+      [
+        personalTx.id,
+        personalTx.workspace_id,
+        personalTx.type,
+        personalTx.account_id,
+        personalTx.category_id,
+        personalTx.amount,
+        personalTx.transaction_date,
+        personalTx.merchant,
+        personalTx.note,
+        personalTx.payment_method,
+        personalTx.created_by_user_id,
+        now,
+        now,
+        deviceId,
+      ]
+    );
+
+    // 4. Create Family Income (enqueued to Family sync_queue_v2 without exposing Personal account details)
+    const familyTx = V2TransactionSchema.parse({
+      id: familyTxId,
+      workspace_id: FAMILY_WORKSPACE_ID,
+      type: "income",
+      account_id: params.familyAccountId,
+      destination_account_id: null,
+      category_id: familyContribCatId,
+      savings_goal_id: null,
+      amount: intAmount,
+      transaction_date: params.transactionDate,
+      merchant: `Setoran: ${contributorLabel}`,
+      note: cleanNote,
+      payment_method: "TRANSFER",
+      payer_user_id: params.payerUserId ?? user.id,
+      beneficiary_user_id: null,
+      source: "manual",
+      status: "posted",
+      created_by_user_id: user.id,
+      created_at: now,
+      updated_at: now,
+      revision: 1,
+      origin_device_id: deviceId,
+      deleted_at: null,
+    });
+
+    await db.runAsync(
+      `INSERT INTO transactions (
+        id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
+        amount, transaction_date, merchant, note, payment_method,
+        payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'manual', 'posted', ?, ?, ?, 1, ?, NULL)`,
+      [
+        familyTx.id,
+        familyTx.workspace_id,
+        familyTx.type,
+        familyTx.account_id,
+        familyTx.category_id,
+        familyTx.amount,
+        familyTx.transaction_date,
+        familyTx.merchant,
+        familyTx.note,
+        familyTx.payment_method,
+        familyTx.payer_user_id,
+        familyTx.created_by_user_id,
+        now,
+        now,
+        deviceId,
+      ]
+    );
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: FAMILY_WORKSPACE_ID,
+      workspaceType: "family",
+      entityType: "transaction",
+      entityId: familyTx.id,
+      operation: "upsert",
+      revision: 1,
+      baseRevision: 0,
+      payload: familyTx,
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: PERSONAL_WORKSPACE_ID,
+      actorUserId: user.id,
+      deviceId,
+      action: "bridge.personal_to_family_out",
+      entityType: "transaction",
+      entityId: personalTx.id,
+      now,
+    });
+    await appendAuditLogInTx({
+      workspaceId: FAMILY_WORKSPACE_ID,
+      actorUserId: user.id,
+      deviceId,
+      action: "bridge.personal_to_family_in",
+      entityType: "transaction",
+      entityId: familyTx.id,
+      now,
+    });
+  });
+
+  return { personalTxId, familyTxId };
+}
+
+/**
+ * Finds or creates the dedicated "Talangan Anggota (Reimburse)" account in Family workspace.
+ */
+export async function ensureFamilyReimbursementAccount(): Promise<Account> {
+  const reimburseId = `${FAMILY_WORKSPACE_ID}-acc-reimburse`;
+  const existingList = await listAccounts(FAMILY_WORKSPACE_ID, true);
+  const found = existingList.find((a) => a.id === reimburseId && !a.is_archived);
+  if (found) return found;
+
+  return saveAccount({
+    id: reimburseId,
+    workspaceId: FAMILY_WORKSPACE_ID,
+    name: "Talangan Anggota (Reimburse)",
+    type: "other",
+    openingBalance: 0,
+    isArchived: false,
+  });
+}
+
+/**
+ * Feature 2 (FR-WS-05): Explicitly shares/copies a single Personal expense/income into Family workspace
+ * (e.g. household expense paid out-of-pocket for family budget tracking & reimbursement).
+ */
+export async function sharePersonalTransactionToFamily(params: {
+  personalTransactionId: string;
+  familyAccountId: string;
+  familyCategoryId: string;
+  payerUserId?: string | null;
+  noteOverride?: string;
+}): Promise<V2Transaction> {
+  const db = await getDatabase();
+  const srcTx = await db.getFirstAsync<V2Transaction>(
+    "SELECT * FROM transactions WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+    [params.personalTransactionId, PERSONAL_WORKSPACE_ID]
+  );
+
+  if (!srcTx) {
+    throw new Error("Transaksi Pribadi sumber tidak ditemukan.");
+  }
+  if (srcTx.type === "transfer") {
+    throw new Error("Hanya transaksi pengeluaran atau pemasukan yang dapat dibagikan ke Keluarga.");
+  }
+
+  const baseNote = (params.noteOverride ?? srcTx.note ?? "").trim();
+  const familyTx = await saveV2Transaction({
+    workspaceId: FAMILY_WORKSPACE_ID,
+    type: srcTx.type,
+    accountId: params.familyAccountId,
+    categoryId: params.familyCategoryId,
+    amount: toIntegerRupiah(srcTx.amount),
+    transactionDate: srcTx.transaction_date,
+    merchant: srcTx.merchant,
+    note: baseNote ? `${baseNote} [Talangan Pribadi]` : "[Talangan Pribadi]",
+    paymentMethod: srcTx.payment_method,
+    payerUserId: params.payerUserId ?? null,
+    source: "manual",
+    status: "posted",
+  });
+
+  // Mark source personal transaction locally so UI shows it has already been shared
+  if (!srcTx.note.includes(PERSONAL_TO_FAMILY_SHARED_TAG)) {
+    const nextNote = srcTx.note
+      ? `${srcTx.note} ${PERSONAL_TO_FAMILY_SHARED_TAG}`
+      : PERSONAL_TO_FAMILY_SHARED_TAG;
+    await db.runAsync(
+      "UPDATE transactions SET note = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
+      [nextNote, new Date().toISOString(), srcTx.id, PERSONAL_WORKSPACE_ID]
+    );
+  }
+
+  return familyTx;
+}

@@ -1,5 +1,6 @@
 import type {
   AccountType,
+  ConsolidatedLocalOverview,
   V2TransactionType,
   Workspace,
 } from "@budget-hub/shared";
@@ -14,7 +15,9 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { ContributeToFamilyModal } from "../components/PersonalFamilyBridgeModals";
 import {
+  getConsolidatedLocalOverview,
   getWorkspaceDashboardData,
   saveAccount,
   type V2TransactionRich,
@@ -57,6 +60,9 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const now = new Date();
   const [dashboard, setDashboard] = useState<WorkspaceDashboardData | null>(null);
+  const [consolidated, setConsolidated] = useState<ConsolidatedLocalOverview | null>(null);
+  const [showConsolidated, setShowConsolidated] = useState(false);
+  const [showContributeModal, setShowContributeModal] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -71,12 +77,19 @@ export function HomeScreen({
     setLoading(true);
     setError(null);
     try {
-      const data = await getWorkspaceDashboardData({
-        workspaceId: workspace.id,
-        year: now.getFullYear(),
-        month: now.getMonth() + 1,
-      });
+      const [data, combined] = await Promise.all([
+        getWorkspaceDashboardData({
+          workspaceId: workspace.id,
+          year: now.getFullYear(),
+          month: now.getMonth() + 1,
+        }),
+        getConsolidatedLocalOverview({
+          year: now.getFullYear(),
+          month: now.getMonth() + 1,
+        }),
+      ]);
       setDashboard(data);
+      setConsolidated(combined);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memuat ringkasan beranda.");
     } finally {
@@ -137,6 +150,60 @@ export function HomeScreen({
           </Text>
         </View>
       )}
+
+      {/* Personal <-> Family Bridge Bar & Local Consolidated Net Worth */}
+      <View style={styles.bridgeCard}>
+        <View style={styles.rowBetween}>
+          <TouchableOpacity
+            style={{ flex: 1 }}
+            onPress={() => setShowConsolidated((v) => !v)}
+          >
+            <Text style={styles.bridgeTitle}>
+              {showConsolidated
+                ? "Sembunyikan Saldo Gabungan ▲"
+                : "Lihat Saldo Gabungan (Pribadi + Keluarga) ▼"}
+            </Text>
+            <Text style={styles.bridgeHint}>Hanya tampil lokal di layar HP ini</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.bridgeBtn}
+            onPress={() => setShowContributeModal(true)}
+          >
+            <Text style={styles.bridgeBtnText}>⇄ Setor ke Keluarga</Text>
+          </TouchableOpacity>
+        </View>
+
+        {showConsolidated && consolidated && (
+          <View style={styles.consolidatedBox}>
+            <View style={styles.rowBetween}>
+              <Text style={styles.consolidatedLabel}>Total Kekayaan Gabungan</Text>
+              <Text style={styles.consolidatedTotal}>
+                {formatRp(consolidated.combined_balance)}
+              </Text>
+            </View>
+            <View style={styles.metricRow}>
+              <View style={styles.metricBox}>
+                <Text style={styles.metricLabel}>Saldo Pribadi</Text>
+                <Text style={[styles.metricValue, { color: colors.text }]}>
+                  {formatRp(consolidated.personal_balance)}
+                </Text>
+              </View>
+              <View style={styles.metricBox}>
+                <Text style={styles.metricLabel}>Saldo Keluarga</Text>
+                <Text style={[styles.metricValue, { color: colors.primary }]}>
+                  {formatRp(consolidated.family_balance)}
+                </Text>
+              </View>
+            </View>
+            {consolidated.inter_workspace_contribution > 0 && (
+              <Text style={styles.transferHint}>
+                Setoran Pribadi → Kas Keluarga bulan ini:{" "}
+                {formatRp(consolidated.inter_workspace_contribution)}
+              </Text>
+            )}
+          </View>
+        )}
+      </View>
 
       {/* Global Quick Actions */}
       <View style={styles.quickRow}>
@@ -444,6 +511,15 @@ export function HomeScreen({
           </View>
         </View>
       </Modal>
+
+      <ContributeToFamilyModal
+        visible={showContributeModal}
+        onClose={() => setShowContributeModal(false)}
+        onSaved={() => {
+          loadDashboard();
+          onDataChanged();
+        }}
+      />
     </View>
   );
 }
@@ -474,6 +550,31 @@ const styles = StyleSheet.create({
     padding: 10,
   },
   privacyBannerText: { fontSize: 11, color: "#166534", lineHeight: 16 },
+  bridgeCard: {
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    padding: 11,
+    gap: 8,
+  },
+  bridgeTitle: { fontSize: 12, fontWeight: "700", color: colors.primary },
+  bridgeHint: { fontSize: 10, color: colors.muted },
+  bridgeBtn: {
+    backgroundColor: "#0F766E",
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  bridgeBtnText: { fontSize: 11, fontWeight: "700", color: colors.white },
+  consolidatedBox: {
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: "#F1F5F9",
+    gap: 6,
+  },
+  consolidatedLabel: { fontSize: 12, fontWeight: "600", color: colors.text },
+  consolidatedTotal: { fontSize: 16, fontWeight: "700", color: "#0F766E" },
   quickRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   quickBtn: {
     flexGrow: 1,

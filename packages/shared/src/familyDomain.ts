@@ -477,6 +477,85 @@ export function calculatePeriodCashflow(
   };
 }
 
+export const PERSONAL_TO_FAMILY_CONTRIBUTION_TAG = "[BRIDGE:CONTRIBUTION]";
+export const PERSONAL_TO_FAMILY_SHARED_TAG = "[BRIDGE:SHARED]";
+
+export interface ConsolidatedLocalOverview {
+  personal_balance: number;
+  family_balance: number;
+  combined_balance: number;
+  inter_workspace_contribution: number;
+  consolidated_external_income: number;
+  consolidated_external_expense: number;
+  consolidated_net_cashflow: number;
+}
+
+/**
+ * Computes device-local consolidated net worth & deduplicated household cashflow
+ * across Personal and Family workspaces without leaking any Personal records to sync.
+ */
+export function calculateConsolidatedOverview(params: {
+  personalAccounts: readonly Account[];
+  personalTransactions: readonly V2Transaction[];
+  familyAccounts: readonly Account[];
+  familyTransactions: readonly V2Transaction[];
+  startDate?: string;
+  endDate?: string;
+}): ConsolidatedLocalOverview {
+  const personalBalances = calculateAccountBalances(
+    params.personalAccounts,
+    params.personalTransactions
+  );
+  const familyBalances = calculateAccountBalances(
+    params.familyAccounts,
+    params.familyTransactions
+  );
+
+  const personalBalance = personalBalances.reduce((s, a) => s + a.current_balance, 0);
+  const familyBalance = familyBalances.reduce((s, a) => s + a.current_balance, 0);
+
+  const personalCf = calculatePeriodCashflow(
+    params.personalTransactions,
+    params.startDate,
+    params.endDate
+  );
+  const familyCf = calculatePeriodCashflow(
+    params.familyTransactions,
+    params.startDate,
+    params.endDate
+  );
+
+  // Deduplicate internal Personal -> Family contributions so household income/expense is never double-counted
+  let internalContribution = 0;
+  for (const tx of params.personalTransactions) {
+    if (tx.deleted_at !== null || tx.status !== "posted" || tx.type !== "expense") continue;
+    if (params.startDate && tx.transaction_date < params.startDate) continue;
+    if (params.endDate && tx.transaction_date > params.endDate) continue;
+    if (tx.note.includes(PERSONAL_TO_FAMILY_CONTRIBUTION_TAG)) {
+      internalContribution += tx.amount;
+    }
+  }
+
+  const externalIncome = Math.max(
+    0,
+    personalCf.total_income + familyCf.total_income - internalContribution
+  );
+  const externalExpense = Math.max(
+    0,
+    personalCf.total_expense + familyCf.total_expense - internalContribution
+  );
+
+  return {
+    personal_balance: personalBalance,
+    family_balance: familyBalance,
+    combined_balance: personalBalance + familyBalance,
+    inter_workspace_contribution: internalContribution,
+    consolidated_external_income: externalIncome,
+    consolidated_external_expense: externalExpense,
+    consolidated_net_cashflow: externalIncome - externalExpense,
+  };
+}
+
 export function isSavingsBudgetCategory(
   cat: Pick<V2Category, "group_name" | "name">
 ): boolean {

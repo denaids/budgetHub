@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
   SavingsGoalSchema,
   V2TransactionSchema,
   calculateAccountBalances,
   calculateCategoryBudgetProgress,
+  calculateConsolidatedOverview,
   calculatePeriodCashflow,
   calculateSavingsGoalMetrics,
   computeRetryBackoffMs,
@@ -412,5 +414,111 @@ describe("Financial Domain Invariants", () => {
     assert.equal(progress.items[0]?.is_savings_category, true);
     assert.equal(progress.items[0]?.utilization_pct, 100);
     assert.equal(progress.items[0]?.status, "SAFE"); // 100% savings achieved is green SAFE, not red OVER
+  });
+
+  it("computes consolidated Personal + Family net worth and deduplicates inter-workspace contributions", () => {
+    const now = "2026-12-21T01:00:00.000Z";
+    const personalAccounts: Account[] = [
+      {
+        id: "p-acc",
+        workspace_id: "ws-personal",
+        name: "BCA Pribadi",
+        type: "bank",
+        opening_balance: 0,
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        origin_device_id: "dev-1",
+        deleted_at: null,
+      },
+    ];
+    const familyAccounts: Account[] = [
+      {
+        id: "f-acc",
+        workspace_id: "ws-family",
+        name: "BCA Keluarga",
+        type: "bank",
+        opening_balance: 0,
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        origin_device_id: "dev-1",
+        deleted_at: null,
+      },
+    ];
+
+    const personalTxs: V2Transaction[] = [
+      V2TransactionSchema.parse({
+        id: "p-salary",
+        workspace_id: "ws-personal",
+        type: "income",
+        account_id: "p-acc",
+        category_id: "p-cat-inc",
+        amount: 20_000_000,
+        transaction_date: "2026-12-01",
+        created_by_user_id: "usr-1",
+        created_at: now,
+        updated_at: now,
+      }),
+      V2TransactionSchema.parse({
+        id: "p-contrib",
+        workspace_id: "ws-personal",
+        type: "expense",
+        account_id: "p-acc",
+        category_id: "p-cat-contrib",
+        amount: 10_000_000,
+        transaction_date: "2026-12-02",
+        note: `Setoran bulanan ${PERSONAL_TO_FAMILY_CONTRIBUTION_TAG}`,
+        created_by_user_id: "usr-1",
+        created_at: now,
+        updated_at: now,
+      }),
+    ];
+
+    const familyTxs: V2Transaction[] = [
+      V2TransactionSchema.parse({
+        id: "f-contrib",
+        workspace_id: "ws-family",
+        type: "income",
+        account_id: "f-acc",
+        category_id: "f-cat-inc",
+        amount: 10_000_000,
+        transaction_date: "2026-12-02",
+        created_by_user_id: "usr-1",
+        created_at: now,
+        updated_at: now,
+      }),
+      V2TransactionSchema.parse({
+        id: "f-groceries",
+        workspace_id: "ws-family",
+        type: "expense",
+        account_id: "f-acc",
+        category_id: "f-cat-food",
+        amount: 6_000_000,
+        transaction_date: "2026-12-10",
+        created_by_user_id: "usr-1",
+        created_at: now,
+        updated_at: now,
+      }),
+    ];
+
+    const overview = calculateConsolidatedOverview({
+      personalAccounts,
+      personalTransactions: personalTxs,
+      familyAccounts,
+      familyTransactions: familyTxs,
+      startDate: "2026-12-01",
+      endDate: "2026-12-31",
+    });
+
+    assert.equal(overview.personal_balance, 10_000_000);
+    assert.equal(overview.family_balance, 4_000_000);
+    assert.equal(overview.combined_balance, 14_000_000);
+    assert.equal(overview.inter_workspace_contribution, 10_000_000);
+    assert.equal(overview.consolidated_external_income, 20_000_000);
+    assert.equal(overview.consolidated_external_expense, 6_000_000);
+    assert.equal(overview.consolidated_net_cashflow, 14_000_000);
   });
 });

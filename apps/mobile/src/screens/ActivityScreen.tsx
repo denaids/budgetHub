@@ -1,8 +1,10 @@
-import type {
-  Account,
-  V2Category,
-  V2TransactionType,
-  Workspace,
+import {
+  PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
+  PERSONAL_TO_FAMILY_SHARED_TAG,
+  type Account,
+  type V2Category,
+  type V2TransactionType,
+  type Workspace,
 } from "@budget-hub/shared";
 import React, { useCallback, useEffect, useState } from "react";
 import {
@@ -14,6 +16,7 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { SharePersonalTxToFamilyModal } from "../components/PersonalFamilyBridgeModals";
 import {
   getMonthDateBounds,
   listAccounts,
@@ -71,6 +74,7 @@ export function ActivityScreen({
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [categories, setCategories] = useState<V2Category[]>([]);
   const [transactions, setTransactions] = useState<V2TransactionRich[]>([]);
+  const [sharingTx, setSharingTx] = useState<V2TransactionRich | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -287,71 +291,108 @@ export function ActivityScreen({
               Tidak ada transaksi yang cocok dengan filter saat ini.
             </Text>
           ) : (
-            transactions.map((tx) => (
-              <View key={tx.id} style={styles.txItem}>
-                <TouchableOpacity
-                  style={{ flex: 1 }}
-                  onPress={() => onEditTransaction(tx)}
-                >
-                  <View style={styles.txTitleRow}>
-                    <Text style={styles.txTitle}>
-                      {tx.merchant ||
-                        (tx.type === "transfer"
-                          ? `${tx.account_name} → ${tx.destination_account_name}`
-                          : tx.category_name || "Transaksi")}
-                    </Text>
-                    {tx.status === "draft" && (
-                      <View style={styles.draftBadge}>
-                        <Text style={styles.draftBadgeText}>DRAFT OCR</Text>
-                      </View>
-                    )}
-                  </View>
-                  <Text style={styles.txMeta}>
-                    {tx.transaction_date} •{" "}
-                    {tx.type === "transfer"
-                      ? `Transfer: ${tx.account_name} → ${tx.destination_account_name}${
-                          tx.savings_goal_name ? ` • Goal: ${tx.savings_goal_name}` : ""
-                        }${tx.category_name ? ` • Budget: ${tx.category_name}` : ""}`
-                      : `${tx.account_name} • ${tx.category_name ?? "Tanpa Kategori"}`}
-                  </Text>
-                  {tx.note ? <Text style={styles.txNote}>{tx.note}</Text> : null}
-                </TouchableOpacity>
+            transactions.map((tx) => {
+              const isSharedToFamily = tx.note.includes(PERSONAL_TO_FAMILY_SHARED_TAG);
+              const isBridgeContribution = tx.note.includes(
+                PERSONAL_TO_FAMILY_CONTRIBUTION_TAG
+              );
+              const displayNote = tx.note
+                .replace(PERSONAL_TO_FAMILY_SHARED_TAG, "")
+                .replace(PERSONAL_TO_FAMILY_CONTRIBUTION_TAG, "")
+                .trim();
+              const canShareToFamily =
+                workspace.type === "personal" &&
+                tx.status === "posted" &&
+                tx.type !== "transfer" &&
+                !isBridgeContribution;
 
-                <View style={styles.rightCol}>
-                  <Text
-                    style={[
-                      styles.txAmount,
-                      {
-                        color:
-                          tx.type === "income"
-                            ? "#15803D"
-                            : tx.type === "transfer"
-                              ? "#1D4ED8"
-                              : "#0F172A",
-                      },
-                    ]}
+              return (
+                <View key={tx.id} style={styles.txItem}>
+                  <TouchableOpacity
+                    style={{ flex: 1 }}
+                    onPress={() => onEditTransaction(tx)}
                   >
-                    {tx.type === "income" ? "+" : tx.type === "expense" ? "-" : "⇄ "}
-                    {formatRp(tx.amount)}
-                  </Text>
-                  <View style={styles.itemActions}>
-                    {tx.category_id && (
-                      <TouchableOpacity
-                        onPress={() => setCategoryFilter(tx.category_id)}
-                      >
-                        <Text style={styles.filterLink}>Filter Pos</Text>
+                    <View style={styles.txTitleRow}>
+                      <Text style={styles.txTitle}>
+                        {tx.merchant ||
+                          (tx.type === "transfer"
+                            ? `${tx.account_name} → ${tx.destination_account_name}`
+                            : tx.category_name || "Transaksi")}
+                      </Text>
+                      {tx.status === "draft" && (
+                        <View style={styles.draftBadge}>
+                          <Text style={styles.draftBadgeText}>DRAFT OCR</Text>
+                        </View>
+                      )}
+                      {isSharedToFamily && (
+                        <View style={styles.sharedBadge}>
+                          <Text style={styles.sharedBadgeText}>KE KELUARGA</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={styles.txMeta}>
+                      {tx.transaction_date} •{" "}
+                      {tx.type === "transfer"
+                        ? `Transfer: ${tx.account_name} → ${tx.destination_account_name}${
+                            tx.savings_goal_name ? ` • Goal: ${tx.savings_goal_name}` : ""
+                          }${tx.category_name ? ` • Budget: ${tx.category_name}` : ""}`
+                        : `${tx.account_name} • ${tx.category_name ?? "Tanpa Kategori"}`}
+                    </Text>
+                    {displayNote ? (
+                      <Text style={styles.txNote}>{displayNote}</Text>
+                    ) : null}
+                  </TouchableOpacity>
+
+                  <View style={styles.rightCol}>
+                    <Text
+                      style={[
+                        styles.txAmount,
+                        {
+                          color:
+                            tx.type === "income"
+                              ? "#15803D"
+                              : tx.type === "transfer"
+                                ? "#1D4ED8"
+                                : "#0F172A",
+                        },
+                      ]}
+                    >
+                      {tx.type === "income" ? "+" : tx.type === "expense" ? "-" : "⇄ "}
+                      {formatRp(tx.amount)}
+                    </Text>
+                    <View style={styles.itemActions}>
+                      {canShareToFamily && !isSharedToFamily && (
+                        <TouchableOpacity onPress={() => setSharingTx(tx)}>
+                          <Text style={styles.shareLink}>↗ Ke Keluarga</Text>
+                        </TouchableOpacity>
+                      )}
+                      {tx.category_id && (
+                        <TouchableOpacity
+                          onPress={() => setCategoryFilter(tx.category_id)}
+                        >
+                          <Text style={styles.filterLink}>Filter Pos</Text>
+                        </TouchableOpacity>
+                      )}
+                      <TouchableOpacity onPress={() => handleConfirmDelete(tx)}>
+                        <Text style={styles.deleteLink}>Hapus</Text>
                       </TouchableOpacity>
-                    )}
-                    <TouchableOpacity onPress={() => handleConfirmDelete(tx)}>
-                      <Text style={styles.deleteLink}>Hapus</Text>
-                    </TouchableOpacity>
+                    </View>
                   </View>
                 </View>
-              </View>
-            ))
+              );
+            })
           )}
         </View>
       )}
+
+      <SharePersonalTxToFamilyModal
+        transaction={sharingTx}
+        onClose={() => setSharingTx(null)}
+        onShared={() => {
+          loadData();
+          onDataChanged();
+        }}
+      />
     </View>
   );
 }
@@ -445,11 +486,19 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   draftBadgeText: { fontSize: 9, fontWeight: "700", color: "#92400E" },
+  sharedBadge: {
+    backgroundColor: "#DCFCE7",
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  sharedBadgeText: { fontSize: 9, fontWeight: "700", color: "#166534" },
   txMeta: { fontSize: 11, color: colors.muted, marginTop: 2 },
   txNote: { fontSize: 11, color: "#475569", marginTop: 2 },
   rightCol: { alignItems: "flex-end", gap: 4 },
   txAmount: { fontSize: 13, fontWeight: "700" },
   itemActions: { flexDirection: "row", gap: 10 },
+  shareLink: { fontSize: 11, fontWeight: "700", color: "#0F766E" },
   filterLink: { fontSize: 11, fontWeight: "600", color: colors.primary },
   deleteLink: { fontSize: 11, fontWeight: "600", color: colors.danger },
 });

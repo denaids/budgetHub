@@ -50,10 +50,11 @@ flowchart LR
 1. **Local-First & Offline-First (`apps/mobile`)**:
    - SQLite di setiap perangkat adalah *source of truth* utama perangkat tersebut. Seluruh fitur pencatatan akun, transaksi (`income`, `expense`, `transfer`), anggaran bulanan, laporan, dan panduan bekerja penuh tanpa internet.
    - Mode default adalah **Standalone** (tanpa ketergantungan VPS/server kustom).
-2. **Multi-Workspace Isolation (`personal` vs `family`)**:
+2. **Multi-Workspace Isolation & Explicit Bridge (`personal` vs `family`)**:
    - Setiap entitas bisnis memiliki `workspace_id`.
-   - Data workspace **Personal** bersifat privat di perangkat (dan backup terenkripsi milik user), serta **dilarang keras** masuk ke `sync_queue` Family Spreadsheet.
+   - Data workspace **Personal** bersifat privat di perangkat (dan backup terenkripsi milik user), serta **dilarang keras** masuk ke `sync_queue` Family Spreadsheet secara otomatis.
    - Workspace **Family** bertukar data antar-perangkat melalui satu Google Spreadsheet bersama (`ChangeLog` append-only + tab entitas berversi).
+   - **Jembatan Eksplisit (`FR-WS-05`)**: Pengguna dapat secara eksplisit melakukan (a) **Setor / Kontribusi Pribadi → Kas Keluarga** (atomik mengurangi akun pribadi secara lokal & mencatat pemasukan iuran di Family), (b) **Catat Talangan / Bagikan Transaksi ke Keluarga** (termasuk dukungan akun `Talangan Anggota` untuk reimburse), serta (c) melihat **Ringkasan Kekayaan Gabungan** (`Pribadi + Keluarga`) yang dihitung murni secara lokal di layar HP sendiri.
 3. **Jalur Komplementer (`apps/api` & Telegram Bot)**:
    - Dipertahankan untuk keluarga yang juga ingin mencatat transaksi cepat via chat/foto grup Telegram 24/7 atau menghubungkan mobile ke `mode: "backend"`.
 4. **Human Confirmation atas Output AI**:
