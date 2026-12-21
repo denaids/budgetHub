@@ -1,7 +1,6 @@
 import {
   FAMILY_BUDGET_TEMPLATES,
   calculateBudgetAllocation,
-  type SavingsGoal,
   type V2Category,
   type Workspace,
 } from "@budget-hub/shared";
@@ -17,16 +16,16 @@ import {
   View,
 } from "react-native";
 import { CategoryManagerModal } from "../components/CategoryManagerModal";
+import { SavingsGoalSection } from "../components/SavingsGoalSection";
 import {
-  addGoalContribution,
   getWorkspaceDashboardData,
   listArchivedSemesterRevisions,
   listMonthlyBudgetLines,
   listSavingsGoals,
   listV2Categories,
   saveMonthlyBudget,
-  saveSavingsGoal,
   type ArchivedRevisionItem,
+  type SavingsGoalRich,
   type WorkspaceDashboardData,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
@@ -59,12 +58,14 @@ function getStatusColor(status: "SAFE" | "WARNING" | "OVER"): string {
 interface BudgetScreenProps {
   workspace: Workspace;
   refreshTrigger: number;
+  onRealizeSavingsGoal?: (goalId: string) => void;
   onDataChanged: () => void;
 }
 
 export function BudgetScreen({
   workspace,
   refreshTrigger,
+  onRealizeSavingsGoal,
   onDataChanged,
 }: BudgetScreenProps) {
   const now = new Date();
@@ -76,7 +77,7 @@ export function BudgetScreen({
   const [draftAmounts, setDraftAmounts] = useState<Record<string, string>>({});
   const [editingMode, setEditingMode] = useState(false);
 
-  const [goals, setGoals] = useState<Array<SavingsGoal & { contributed_amount: number }>>([]);
+  const [goals, setGoals] = useState<SavingsGoalRich[]>([]);
   const [archivedRevisions, setArchivedRevisions] = useState<ArchivedRevisionItem[]>([]);
   const [showArchivedRevisions, setShowArchivedRevisions] = useState(false);
 
@@ -88,11 +89,6 @@ export function BudgetScreen({
   const [showTplModal, setShowTplModal] = useState(false);
   const [tplIncomeInput, setTplIncomeInput] = useState("15000000");
   const [tplId, setTplId] = useState(FAMILY_BUDGET_TEMPLATES[0]!.id);
-
-  // Savings goal modal
-  const [showGoalModal, setShowGoalModal] = useState(false);
-  const [goalName, setGoalName] = useState("");
-  const [goalTarget, setGoalTarget] = useState("");
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -197,24 +193,6 @@ export function BudgetScreen({
     } finally {
       setSaving(false);
     }
-  };
-
-  const handleSaveGoal = async () => {
-    const amt = Number(goalTarget.replace(/[^\d]/g, "")) || 0;
-    if (!goalName.trim() || amt <= 0) {
-      Alert.alert("Data Belum Lengkap", "Isi nama target tabungan dan nominal > 0.");
-      return;
-    }
-    await saveSavingsGoal({
-      workspaceId: workspace.id,
-      name: goalName,
-      targetAmount: amt,
-    });
-    setGoalName("");
-    setGoalTarget("");
-    setShowGoalModal(false);
-    await loadData();
-    onDataChanged();
   };
 
   const bp = dashboard?.budget_progress;
@@ -366,13 +344,20 @@ export function BudgetScreen({
             ) : (
               <View style={{ gap: 12 }}>
                 {bp.items.map((item) => {
-                  const statusColor = getStatusColor(item.status);
+                  const statusColor = item.is_savings_category
+                    ? "#0F766E"
+                    : getStatusColor(item.status);
                   return (
                     <View key={item.category_id} style={styles.catProgressItem}>
                       <View style={styles.rowBetween}>
-                        <Text style={styles.catName}>{item.category_name}</Text>
+                        <Text style={styles.catName}>
+                          {item.category_name}
+                          {item.is_savings_category ? " • [Tabungan]" : ""}
+                        </Text>
                         <Text style={[styles.catPct, { color: statusColor }]}>
-                          {item.utilization_pct}%
+                          {item.is_savings_category && item.utilization_pct >= 100
+                            ? `Tercapai (${item.utilization_pct}%)`
+                            : `${item.utilization_pct}%`}
                         </Text>
                       </View>
                       <View style={styles.trackSmall}>
@@ -388,10 +373,15 @@ export function BudgetScreen({
                       </View>
                       <View style={styles.rowBetween}>
                         <Text style={styles.catGroup}>
+                          {item.is_savings_category ? "Terealisasi " : ""}
                           {formatRp(item.used_amount)} / {formatRp(item.budget_amount)}
                         </Text>
                         <Text style={styles.catGroup}>
-                          Sisa: {formatRp(item.remaining_amount)}
+                          {item.is_savings_category
+                            ? item.remaining_amount > 0
+                              ? `Kurang: ${formatRp(item.remaining_amount)}`
+                              : "Target Bulanan Terpenuhi"
+                            : `Sisa: ${formatRp(item.remaining_amount)}`}
                         </Text>
                       </View>
                     </View>
@@ -401,54 +391,17 @@ export function BudgetScreen({
             )}
           </View>
 
-          {/* Savings Goals */}
-          <View style={styles.card}>
-            <View style={styles.rowBetween}>
-              <Text style={styles.cardTitle}>Target Tabungan</Text>
-              <TouchableOpacity onPress={() => setShowGoalModal(true)}>
-                <Text style={styles.linkText}>+ Target Baru</Text>
-              </TouchableOpacity>
-            </View>
-            {goals.length === 0 ? (
-              <Text style={styles.catGroup}>
-                Belum ada target tabungan (misal Dana Darurat / Pendidikan Anak).
-              </Text>
-            ) : (
-              goals.map((g) => {
-                const pct = Math.min(
-                  100,
-                  Math.round((g.contributed_amount / g.target_amount) * 100)
-                );
-                return (
-                  <View key={g.id} style={styles.goalItem}>
-                    <View style={styles.rowBetween}>
-                      <Text style={styles.catName}>{g.name}</Text>
-                      <TouchableOpacity
-                        style={styles.topupBtn}
-                        onPress={async () => {
-                          await addGoalContribution({ goalId: g.id, amount: 250_000 });
-                          await loadData();
-                        }}
-                      >
-                        <Text style={styles.topupText}>+250rb</Text>
-                      </TouchableOpacity>
-                    </View>
-                    <View style={styles.trackSmall}>
-                      <View
-                        style={[
-                          styles.fill,
-                          { width: `${pct}%`, backgroundColor: colors.primary },
-                        ]}
-                      />
-                    </View>
-                    <Text style={styles.catGroup}>
-                      {formatRp(g.contributed_amount)} / {formatRp(g.target_amount)} ({pct}%)
-                    </Text>
-                  </View>
-                );
-              })
-            )}
-          </View>
+          {/* Savings Goals Management (Target, Due Date, Edit Balance, Delete) */}
+          <SavingsGoalSection
+            workspaceId={workspace.id}
+            goals={goals}
+            accounts={(dashboard?.account_balances ?? []).map((ab) => ab.account)}
+            onRealizeTransfer={onRealizeSavingsGoal}
+            onChanged={() => {
+              loadData();
+              onDataChanged();
+            }}
+          />
 
           {/* Deprecated Revisi S2 Read-Only Archive (only shown when legacy history exists) */}
           {archivedRevisions.length > 0 && (
@@ -535,49 +488,6 @@ export function BudgetScreen({
                 onPress={handleApplyTemplate}
               >
                 <Text style={styles.saveBtnText}>Terapkan</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Add Goal Modal */}
-      <Modal
-        visible={showGoalModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowGoalModal(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.cardTitle}>Target Tabungan Baru</Text>
-            <TextInput
-              style={styles.modalInput}
-              value={goalName}
-              onChangeText={setGoalName}
-              placeholder="Contoh: Dana Darurat Keluarga"
-              placeholderTextColor="#94A3B8"
-            />
-            <TextInput
-              style={styles.modalInput}
-              keyboardType="numeric"
-              value={goalTarget}
-              onChangeText={(t) => setGoalTarget(t.replace(/[^\d]/g, ""))}
-              placeholder="Target Rupiah (mis. 30000000)"
-              placeholderTextColor="#94A3B8"
-            />
-            <View style={styles.actionRow}>
-              <TouchableOpacity
-                style={[styles.outlineBtn, { flex: 1 }]}
-                onPress={() => setShowGoalModal(false)}
-              >
-                <Text style={styles.outlineBtnText}>Batal</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.saveBtn, { flex: 1 }]}
-                onPress={handleSaveGoal}
-              >
-                <Text style={styles.saveBtnText}>Simpan</Text>
               </TouchableOpacity>
             </View>
           </View>

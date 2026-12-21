@@ -6,7 +6,7 @@ import {
 import type * as SQLite from "expo-sqlite";
 import { SQLITE_SCHEMA_STATEMENTS } from "./schema";
 
-export const CURRENT_DB_VERSION = 2;
+export const CURRENT_DB_VERSION = 4;
 
 export const DEFAULT_LOCAL_USER_ID = "usr-local-owner";
 export const PERSONAL_WORKSPACE_ID = "ws-personal-default";
@@ -109,6 +109,7 @@ const V2_DDL_STATEMENTS: string[] = [
     account_id TEXT REFERENCES accounts(id),
     destination_account_id TEXT REFERENCES accounts(id),
     category_id TEXT REFERENCES categories(id),
+    savings_goal_id TEXT REFERENCES savings_goals(id) ON DELETE SET NULL,
     amount INTEGER NOT NULL CHECK (amount > 0),
     transaction_date TEXT NOT NULL,
     merchant TEXT NOT NULL DEFAULT '',
@@ -168,6 +169,7 @@ const V2_DDL_STATEMENTS: string[] = [
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     target_amount INTEGER NOT NULL CHECK (target_amount > 0),
+    current_amount INTEGER NOT NULL DEFAULT 0 CHECK (current_amount >= 0),
     target_date TEXT,
     linked_account_id TEXT REFERENCES accounts(id),
     created_at TEXT NOT NULL,
@@ -611,5 +613,44 @@ export async function runDatabaseMigrations(db: SQLite.SQLiteDatabase): Promise<
     });
 
     await db.execAsync("PRAGMA user_version = 2;");
+  }
+
+  if (currentVersion < 3) {
+    await db.withTransactionAsync(async () => {
+      const cols = await db.getAllAsync<{ name: string }>(
+        "PRAGMA table_info(savings_goals);"
+      );
+      const hasCurrentAmount = cols.some((c) => c.name === "current_amount");
+      if (!hasCurrentAmount) {
+        await db.execAsync(
+          "ALTER TABLE savings_goals ADD COLUMN current_amount INTEGER NOT NULL DEFAULT 0;"
+        );
+      }
+
+      await db.runAsync(
+        `UPDATE savings_goals
+         SET current_amount = MAX(
+           current_amount,
+           COALESCE((SELECT SUM(amount) FROM goal_contributions WHERE goal_id = savings_goals.id), 0)
+         )`
+      );
+    });
+
+    await db.execAsync("PRAGMA user_version = 3;");
+  }
+
+  if (currentVersion < 4) {
+    await db.withTransactionAsync(async () => {
+      const txCols = await db.getAllAsync<{ name: string }>(
+        "PRAGMA table_info(transactions);"
+      );
+      if (!txCols.some((c) => c.name === "savings_goal_id")) {
+        await db.execAsync(
+          "ALTER TABLE transactions ADD COLUMN savings_goal_id TEXT REFERENCES savings_goals(id) ON DELETE SET NULL;"
+        );
+      }
+    });
+
+    await db.execAsync("PRAGMA user_version = 4;");
   }
 }

@@ -161,6 +161,7 @@ export const V2TransactionBaseSchema = z.object({
   account_id: z.string().min(1).nullable(),
   destination_account_id: z.string().min(1).nullable().default(null),
   category_id: z.string().min(1).nullable().default(null),
+  savings_goal_id: z.string().min(1).nullable().default(null),
   amount: PositiveRupiahSchema,
   transaction_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Tanggal harus YYYY-MM-DD"),
   merchant: z.string().default(""),
@@ -201,19 +202,21 @@ export const V2TransactionSchema = V2TransactionBaseSchema.superRefine((tx, ctx)
         message: "Akun asal dan akun tujuan transfer tidak boleh sama.",
       });
     }
-    if (tx.category_id !== null) {
+  } else {
+    if (tx.savings_goal_id !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["savings_goal_id"],
+        message: "Alokasi ke Target Tabungan wajib menggunakan tipe transaksi Transfer antar akun.",
+      });
+    }
+    if (tx.status === "posted" && !tx.category_id) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["category_id"],
-        message: "Transaksi transfer tidak boleh memiliki kategori income/expense.",
+        message: "Kategori wajib dipilih untuk transaksi pemasukan/pengeluaran yang diposting.",
       });
     }
-  } else if (tx.status === "posted" && !tx.category_id) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["category_id"],
-      message: "Kategori wajib dipilih untuk transaksi pemasukan/pengeluaran yang diposting.",
-    });
   }
 });
 export type V2Transaction = z.infer<typeof V2TransactionSchema>;
@@ -249,7 +252,12 @@ export const SavingsGoalSchema = z.object({
   workspace_id: z.string().min(1),
   name: z.string().min(1),
   target_amount: PositiveRupiahSchema,
-  target_date: z.string().nullable().default(null),
+  current_amount: NonNegativeRupiahSchema.default(0),
+  target_date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Format tanggal jatuh tempo harus YYYY-MM-DD")
+    .nullable()
+    .default(null),
   linked_account_id: z.string().nullable().default(null),
   created_at: z.string(),
   updated_at: z.string(),
@@ -257,6 +265,93 @@ export const SavingsGoalSchema = z.object({
   deleted_at: z.string().nullable().default(null),
 });
 export type SavingsGoal = z.infer<typeof SavingsGoalSchema>;
+
+export type SavingsGoalDueStatus =
+  | "completed"
+  | "no_due_date"
+  | "overdue"
+  | "due_soon"
+  | "on_track";
+
+export interface SavingsGoalMetrics {
+  progress_pct: number;
+  remaining_amount: number;
+  is_completed: boolean;
+  due_status: SavingsGoalDueStatus;
+  days_remaining: number | null;
+  suggested_monthly_saving: number | null;
+}
+
+/**
+ * Computes progress, due-date status, remaining days, and integer monthly saving needed.
+ */
+export function calculateSavingsGoalMetrics(
+  goal: Pick<SavingsGoal, "target_amount" | "current_amount" | "target_date">,
+  referenceDateIso = new Date().toISOString().slice(0, 10)
+): SavingsGoalMetrics {
+  const current = toIntegerRupiah(Math.max(0, goal.current_amount));
+  const target = toIntegerRupiah(Math.max(1, goal.target_amount));
+  const remaining = Math.max(0, target - current);
+  const isCompleted = current >= target;
+  const progressPct = Math.min(100, Number(((current / target) * 100).toFixed(1)));
+
+  if (!goal.target_date) {
+    return {
+      progress_pct: progressPct,
+      remaining_amount: remaining,
+      is_completed: isCompleted,
+      due_status: isCompleted ? "completed" : "no_due_date",
+      days_remaining: null,
+      suggested_monthly_saving: null,
+    };
+  }
+
+  const refMs = Date.parse(`${referenceDateIso}T00:00:00Z`);
+  const dueMs = Date.parse(`${goal.target_date}T00:00:00Z`);
+  const daysRemaining =
+    Number.isNaN(refMs) || Number.isNaN(dueMs)
+      ? null
+      : Math.round((dueMs - refMs) / 86_400_000);
+
+  if (isCompleted) {
+    return {
+      progress_pct: progressPct,
+      remaining_amount: 0,
+      is_completed: true,
+      due_status: "completed",
+      days_remaining: daysRemaining,
+      suggested_monthly_saving: 0,
+    };
+  }
+
+  const dueStatus: SavingsGoalDueStatus =
+    daysRemaining === null
+      ? "no_due_date"
+      : daysRemaining < 0
+        ? "overdue"
+        : daysRemaining <= 30
+          ? "due_soon"
+          : "on_track";
+
+  let suggestedMonthly: number | null = null;
+  if (daysRemaining !== null) {
+    if (daysRemaining <= 30) {
+      suggestedMonthly = remaining;
+    } else {
+      const monthsLeft = Math.max(1, Math.ceil(daysRemaining / 30));
+      suggestedMonthly = Math.ceil(remaining / monthsLeft);
+    }
+  }
+
+  return {
+    progress_pct: progressPct,
+    remaining_amount: remaining,
+    is_completed: false,
+    due_status: dueStatus,
+    days_remaining: daysRemaining,
+    suggested_monthly_saving: suggestedMonthly,
+  };
+}
 
 export const GoalContributionSchema = z.object({
   id: z.string().min(1),
@@ -343,6 +438,7 @@ export interface PeriodCashflowSummary {
   total_expense: number;
   net_cashflow: number;
   total_transfer_volume: number;
+  total_savings_allocated: number;
 }
 
 export function calculatePeriodCashflow(
@@ -353,6 +449,7 @@ export function calculatePeriodCashflow(
   let totalIncome = 0;
   let totalExpense = 0;
   let totalTransferVolume = 0;
+  let totalSavingsAllocated = 0;
 
   for (const tx of transactions) {
     if (tx.deleted_at !== null || tx.status !== "posted") continue;
@@ -365,6 +462,9 @@ export function calculatePeriodCashflow(
       totalExpense += tx.amount;
     } else if (tx.type === "transfer") {
       totalTransferVolume += tx.amount;
+      if (tx.savings_goal_id !== null || tx.category_id !== null) {
+        totalSavingsAllocated += tx.amount;
+      }
     }
   }
 
@@ -373,13 +473,27 @@ export function calculatePeriodCashflow(
     total_expense: totalExpense,
     net_cashflow: totalIncome - totalExpense,
     total_transfer_volume: totalTransferVolume,
+    total_savings_allocated: totalSavingsAllocated,
   };
+}
+
+export function isSavingsBudgetCategory(
+  cat: Pick<V2Category, "group_name" | "name">
+): boolean {
+  const combined = `${cat.group_name} ${cat.name}`.toLowerCase();
+  return (
+    combined.includes("tabungan") ||
+    combined.includes("investasi") ||
+    combined.includes("dana darurat") ||
+    combined.includes("saving")
+  );
 }
 
 export interface CategoryBudgetProgressItem {
   category_id: string;
   category_name: string;
   group_name: string;
+  is_savings_category: boolean;
   budget_amount: number;
   used_amount: number;
   remaining_amount: number;
@@ -410,8 +524,8 @@ export function calculateCategoryBudgetProgress(params: {
     if (
       tx.deleted_at !== null ||
       tx.status !== "posted" ||
-      tx.type !== "expense" ||
-      !tx.category_id
+      !tx.category_id ||
+      (tx.type !== "expense" && tx.type !== "transfer")
     ) {
       continue;
     }
@@ -426,6 +540,7 @@ export function calculateCategoryBudgetProgress(params: {
 
   const items: CategoryBudgetProgressItem[] = expenseCats
     .map((cat) => {
+      const isSavings = isSavingsBudgetCategory(cat);
       const budgetAmount = budgetByCat.get(cat.id) ?? 0;
       const usedAmount = spentByCat.get(cat.id) ?? 0;
       const remainingAmount = budgetAmount - usedAmount;
@@ -435,8 +550,13 @@ export function calculateCategoryBudgetProgress(params: {
           : usedAmount > 0
             ? 100
             : 0;
-      const status: CategoryBudgetProgressItem["status"] =
-        pct > 95 ? "OVER" : pct >= 75 ? "WARNING" : "SAFE";
+      const status: CategoryBudgetProgressItem["status"] = isSavings
+        ? "SAFE"
+        : pct > 95
+          ? "OVER"
+          : pct >= 75
+            ? "WARNING"
+            : "SAFE";
 
       totalBudget += budgetAmount;
       totalUsed += usedAmount;
@@ -445,6 +565,7 @@ export function calculateCategoryBudgetProgress(params: {
         category_id: cat.id,
         category_name: cat.name,
         group_name: cat.group_name,
+        is_savings_category: isSavings,
         budget_amount: budgetAmount,
         used_amount: usedAmount,
         remaining_amount: remainingAmount,
@@ -549,6 +670,7 @@ export const FAMILY_SHEET_V2_HEADERS: Record<
     "created_at",
     "updated_at",
     "deleted_at",
+    "savings_goal_id",
   ],
   TransactionItems: [
     "id",
@@ -576,6 +698,7 @@ export const FAMILY_SHEET_V2_HEADERS: Record<
     "workspace_id",
     "name",
     "target_amount",
+    "current_amount",
     "target_date",
     "linked_account_id",
     "revision",

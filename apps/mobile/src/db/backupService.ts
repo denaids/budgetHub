@@ -141,6 +141,7 @@ export async function createLocalBackupV2Snapshot(): Promise<BackupV2Snapshot> {
     savings_goals: savingsGoals.map((g) => ({
       ...g,
       target_amount: toIntegerRupiah(g.target_amount),
+      current_amount: toIntegerRupiah(g.current_amount ?? 0),
     })),
     goal_contributions: goalContributions.map((gc) => ({
       ...gc,
@@ -290,11 +291,11 @@ async function applyV2SnapshotToDatabase(
 
       await db.runAsync(
         `INSERT OR REPLACE INTO transactions (
-          id, workspace_id, type, account_id, destination_account_id, category_id,
+          id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
           amount, transaction_date, merchant, note, payment_method,
           payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
           created_at, updated_at, revision, origin_device_id, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           tx.id,
           tx.workspace_id,
@@ -302,6 +303,7 @@ async function applyV2SnapshotToDatabase(
           tx.account_id,
           tx.destination_account_id,
           tx.category_id,
+          tx.savings_goal_id ?? null,
           toIntegerRupiah(tx.amount),
           tx.transaction_date,
           tx.merchant,
@@ -381,14 +383,15 @@ async function applyV2SnapshotToDatabase(
     for (const goal of snapshot.savings_goals) {
       await db.runAsync(
         `INSERT OR REPLACE INTO savings_goals (
-          id, workspace_id, name, target_amount, target_date, linked_account_id,
+          id, workspace_id, name, target_amount, current_amount, target_date, linked_account_id,
           created_at, updated_at, revision, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           goal.id,
           goal.workspace_id,
           goal.name,
           toIntegerRupiah(goal.target_amount),
+          toIntegerRupiah(goal.current_amount ?? 0),
           goal.target_date,
           goal.linked_account_id,
           goal.created_at,

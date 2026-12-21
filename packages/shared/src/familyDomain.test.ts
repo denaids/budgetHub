@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  SavingsGoalSchema,
   V2TransactionSchema,
   calculateAccountBalances,
   calculateCategoryBudgetProgress,
   calculatePeriodCashflow,
+  calculateSavingsGoalMetrics,
   computeRetryBackoffMs,
   detectSyncConflict,
   generateUuid,
@@ -270,5 +272,145 @@ describe("Financial Domain Invariants", () => {
     assert.equal(res.isArithmeticConsistent, false);
     assert.equal(res.draft.total, 150_000); // NOT silently overwritten!
     assert.ok(res.warnings.length >= 2);
+  });
+
+  it("validates savings goal due dates, integer balances, and monthly saving metrics", () => {
+    const goal = SavingsGoalSchema.parse({
+      id: "goal-edu",
+      workspace_id: "ws-1",
+      name: "Dana Pendidikan Anak",
+      target_amount: 12_000_000,
+      current_amount: 3_000_000,
+      target_date: "2027-06-19", // 180 days (~6 months) from 2026-12-21
+      linked_account_id: null,
+      created_at: "2026-12-21T00:00:00Z",
+      updated_at: "2026-12-21T00:00:00Z",
+    });
+
+    const metrics = calculateSavingsGoalMetrics(goal, "2026-12-21");
+    assert.equal(metrics.progress_pct, 25);
+    assert.equal(metrics.remaining_amount, 9_000_000);
+    assert.equal(metrics.due_status, "on_track");
+    assert.equal(metrics.days_remaining, 180);
+    assert.equal(metrics.suggested_monthly_saving, 1_500_000);
+
+    // Overdue detection
+    const overdue = calculateSavingsGoalMetrics(
+      { target_amount: 5_000_000, current_amount: 2_000_000, target_date: "2026-12-01" },
+      "2026-12-21"
+    );
+    assert.equal(overdue.due_status, "overdue");
+    assert.equal(overdue.days_remaining, -20);
+
+    // Completed detection
+    const completed = calculateSavingsGoalMetrics(
+      { target_amount: 5_000_000, current_amount: 5_200_000, target_date: "2026-12-01" },
+      "2026-12-21"
+    );
+    assert.equal(completed.is_completed, true);
+    assert.equal(completed.due_status, "completed");
+    assert.equal(completed.remaining_amount, 0);
+
+    // Reject invalid due date format or negative balance
+    assert.equal(
+      SavingsGoalSchema.safeParse({
+        ...goal,
+        target_date: "21-12-2027",
+      }).success,
+      false
+    );
+    assert.equal(
+      SavingsGoalSchema.safeParse({
+        ...goal,
+        current_amount: -100,
+      }).success,
+      false
+    );
+  });
+
+  it("realizes savings budget via transfer without polluting expense cashflow", () => {
+    const now = "2026-12-21T01:00:00.000Z";
+    const categories: V2Category[] = [
+      {
+        id: "cat-saving",
+        workspace_id: "ws-1",
+        group_name: "Tabungan & Investasi",
+        name: "Dana Darurat & Investasi",
+        type: "expense",
+        parent_id: null,
+        icon: "piggy-bank",
+        color: null,
+        is_system: true,
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        origin_device_id: "dev-1",
+        deleted_at: null,
+      },
+    ];
+    const lines: BudgetLine[] = [
+      {
+        id: "bl-sav",
+        budget_id: "bud-1",
+        category_id: "cat-saving",
+        amount: 3_000_000,
+        notes: "",
+        created_at: now,
+        updated_at: now,
+      },
+    ];
+
+    // Linking savings_goal_id to an expense must fail (must be a transfer)
+    assert.equal(
+      V2TransactionSchema.safeParse({
+        id: "tx-invalid-goal-exp",
+        workspace_id: "ws-1",
+        type: "expense",
+        account_id: "acc-main",
+        category_id: "cat-saving",
+        savings_goal_id: "goal-1",
+        amount: 3_000_000,
+        transaction_date: "2026-12-15",
+        created_by_user_id: "usr-1",
+        created_at: now,
+        updated_at: now,
+      }).success,
+      false
+    );
+
+    // Valid savings transfer: moves account value, realizes savings budget, keeps expense = 0
+    const savingsTransfer = V2TransactionSchema.parse({
+      id: "tx-sav-trf",
+      workspace_id: "ws-1",
+      type: "transfer",
+      account_id: "acc-main",
+      destination_account_id: "acc-saving",
+      category_id: "cat-saving",
+      savings_goal_id: "goal-1",
+      amount: 3_000_000,
+      transaction_date: "2026-12-15",
+      created_by_user_id: "usr-1",
+      created_at: now,
+      updated_at: now,
+    });
+
+    const cashflow = calculatePeriodCashflow([savingsTransfer], "2026-12-01", "2026-12-31");
+    assert.equal(cashflow.total_expense, 0);
+    assert.equal(cashflow.total_income, 0);
+    assert.equal(cashflow.total_transfer_volume, 3_000_000);
+    assert.equal(cashflow.total_savings_allocated, 3_000_000);
+
+    const progress = calculateCategoryBudgetProgress({
+      categories,
+      budgetLines: lines,
+      transactions: [savingsTransfer],
+      startDate: "2026-12-01",
+      endDate: "2026-12-31",
+    });
+    assert.equal(progress.total_used, 3_000_000);
+    assert.equal(progress.items[0]?.is_savings_category, true);
+    assert.equal(progress.items[0]?.utilization_pct, 100);
+    assert.equal(progress.items[0]?.status, "SAFE"); // 100% savings achieved is green SAFE, not red OVER
   });
 });

@@ -106,6 +106,7 @@ export default function App() {
   const [composerVisible, setComposerVisible] = useState(false);
   const [composerInitialType, setComposerInitialType] =
     useState<V2TransactionType>("expense");
+  const [composerInitialGoalId, setComposerInitialGoalId] = useState<string | null>(null);
   const [composerAutoScan, setComposerAutoScan] = useState(false);
   const [editingTx, setEditingTx] = useState<V2TransactionRich | null>(null);
 
@@ -205,9 +206,14 @@ export default function App() {
     }
   };
 
-  const openQuickComposer = (type: V2TransactionType, scan = false) => {
+  const openQuickComposer = (
+    type: V2TransactionType,
+    scan = false,
+    goalId: string | null = null
+  ) => {
     setEditingTx(null);
     setComposerInitialType(type);
+    setComposerInitialGoalId(goalId);
     setComposerAutoScan(scan);
     setComposerVisible(true);
   };
@@ -215,6 +221,7 @@ export default function App() {
   const openEditComposer = (tx: V2TransactionRich) => {
     setEditingTx(tx);
     setComposerInitialType(tx.type);
+    setComposerInitialGoalId(tx.savings_goal_id ?? null);
     setComposerAutoScan(false);
     setComposerVisible(true);
   };
@@ -392,6 +399,9 @@ export default function App() {
             <BudgetScreen
               workspace={activeWorkspace}
               refreshTrigger={refreshTrigger}
+              onRealizeSavingsGoal={(goalId) =>
+                openQuickComposer("transfer", false, goalId)
+              }
               onDataChanged={() => {
                 refreshAppState();
                 setRefreshTrigger((n) => n + 1);
@@ -470,6 +480,7 @@ export default function App() {
             visible={composerVisible}
             workspace={activeWorkspace}
             initialType={composerInitialType}
+            initialSavingsGoalId={composerInitialGoalId}
             autoStartScan={composerAutoScan}
             editingTransaction={editingTx}
             onClose={() => setComposerVisible(false)}

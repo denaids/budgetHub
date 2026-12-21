@@ -309,7 +309,9 @@ export function ActivityScreen({
                   <Text style={styles.txMeta}>
                     {tx.transaction_date} •{" "}
                     {tx.type === "transfer"
-                      ? `Transfer: ${tx.account_name} → ${tx.destination_account_name}`
+                      ? `Transfer: ${tx.account_name} → ${tx.destination_account_name}${
+                          tx.savings_goal_name ? ` • Goal: ${tx.savings_goal_name}` : ""
+                        }${tx.category_name ? ` • Budget: ${tx.category_name}` : ""}`
                       : `${tx.account_name} • ${tx.category_name ?? "Tanpa Kategori"}`}
                   </Text>
                   {tx.note ? <Text style={styles.txNote}>{tx.note}</Text> : null}

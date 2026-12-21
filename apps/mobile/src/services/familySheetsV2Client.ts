@@ -375,6 +375,7 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
           t.created_at,
           t.updated_at,
           t.deleted_at ?? "",
+          t.savings_goal_id ?? "",
         ]),
       });
     }
@@ -418,6 +419,7 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
           g.workspace_id,
           g.name,
           g.target_amount,
+          g.current_amount ?? 0,
           g.target_date ?? "",
           g.linked_account_id ?? "",
           g.revision,

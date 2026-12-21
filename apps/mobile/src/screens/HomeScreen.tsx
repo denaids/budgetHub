@@ -280,6 +280,11 @@ export function HomeScreen({
                 {formatRp(dashboard.cashflow.net_cashflow)}
               </Text>
             </View>
+            {dashboard.cashflow.total_savings_allocated > 0 && (
+              <Text style={[styles.transferHint, { color: "#0F766E", fontWeight: "600" }]}>
+                Realisasi Tabungan Bulan Ini: {formatRp(dashboard.cashflow.total_savings_allocated)}
+              </Text>
+            )}
             {dashboard.cashflow.total_transfer_volume > 0 && (
               <Text style={styles.transferHint}>
                 Mutasi Transfer Antar Akun: {formatRp(dashboard.cashflow.total_transfer_volume)} (tidak dihitung sbg pemasukan/pengeluaran)

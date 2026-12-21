@@ -1,12 +1,13 @@
-import type {
-  Account,
-  OcrDraftItem,
-  V2Category,
-  V2TransactionSource,
-  V2TransactionStatus,
-  V2TransactionType,
-  Workspace,
-  WorkspaceMember,
+import {
+  isSavingsBudgetCategory,
+  type Account,
+  type OcrDraftItem,
+  type V2Category,
+  type V2TransactionSource,
+  type V2TransactionStatus,
+  type V2TransactionType,
+  type Workspace,
+  type WorkspaceMember,
 } from "@budget-hub/shared";
 import * as ImagePicker from "expo-image-picker";
 import React, { useCallback, useEffect, useState } from "react";
@@ -25,9 +26,11 @@ import {
 import {
   getTransactionItems,
   listAccounts,
+  listSavingsGoals,
   listV2Categories,
   listWorkspaceMembers,
   saveV2Transaction,
+  type SavingsGoalRich,
   type V2TransactionRich,
 } from "../db/repositories";
 import { defaultReceiptExtractionProvider } from "../services/geminiReceiptMobile";
@@ -40,6 +43,7 @@ export interface TransactionComposerModalProps {
   visible: boolean;
   workspace: Workspace;
   initialType?: V2TransactionType;
+  initialSavingsGoalId?: string | null;
   autoStartScan?: boolean;
   editingTransaction?: V2TransactionRich | null;
   onClose: () => void;
@@ -50,6 +54,7 @@ export function TransactionComposerModal({
   visible,
   workspace,
   initialType = "expense",
+  initialSavingsGoalId = null,
   autoStartScan = false,
   editingTransaction = null,
   onClose,
@@ -57,6 +62,7 @@ export function TransactionComposerModal({
 }: TransactionComposerModalProps) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [categories, setCategories] = useState<V2Category[]>([]);
+  const [savingsGoals, setSavingsGoals] = useState<SavingsGoalRich[]>([]);
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [hasGeminiKey, setHasGeminiKey] = useState(false);
   const [enableDriveUpload, setEnableDriveUpload] = useState(false);
@@ -66,6 +72,7 @@ export function TransactionComposerModal({
   const [accountId, setAccountId] = useState<string>("");
   const [destinationAccountId, setDestinationAccountId] = useState<string>("");
   const [categoryId, setCategoryId] = useState<string>("");
+  const [savingsGoalId, setSavingsGoalId] = useState<string | null>(null);
   const [txDate, setTxDate] = useState(new Date().toISOString().slice(0, 10));
   const [merchant, setMerchant] = useState("");
   const [note, setNote] = useState("");
@@ -85,14 +92,16 @@ export function TransactionComposerModal({
   const [saving, setSaving] = useState(false);
 
   const loadFormOptions = useCallback(async () => {
-    const [accs, cats, mbrs, cfg] = await Promise.all([
+    const [accs, cats, goals, mbrs, cfg] = await Promise.all([
       listAccounts(workspace.id, false),
       listV2Categories(workspace.id, false),
+      listSavingsGoals(workspace.id),
       listWorkspaceMembers(workspace.id),
       getIntegrationConfig(),
     ]);
     setAccounts(accs);
     setCategories(cats);
+    setSavingsGoals(goals);
     setMembers(mbrs);
     setHasGeminiKey(Boolean(cfg.geminiApiKey));
     setEnableDriveUpload(cfg.enableDriveReceiptUpload);
@@ -105,6 +114,7 @@ export function TransactionComposerModal({
         editingTransaction.destination_account_id ?? accs[1]?.id ?? ""
       );
       setCategoryId(editingTransaction.category_id ?? "");
+      setSavingsGoalId(editingTransaction.savings_goal_id ?? null);
       setTxDate(editingTransaction.transaction_date);
       setMerchant(editingTransaction.merchant);
       setNote(editingTransaction.note);
@@ -135,24 +145,50 @@ export function TransactionComposerModal({
     } else {
       setTxType(initialType);
       setAmountInput("");
-      setAccountId(accs[0]?.id ?? "");
-      setDestinationAccountId(accs[1]?.id ?? accs[0]?.id ?? "");
-      // If starting from OCR scan, do NOT silently pre-select category!
-      const defaultCats = cats.filter(
-        (c) => c.type === (initialType === "income" ? "income" : "expense")
+      const defaultSourceAcc = accs[0]?.id ?? "";
+      setAccountId(defaultSourceAcc);
+
+      const preselectedGoal = initialSavingsGoalId
+        ? (goals.find((g) => g.id === initialSavingsGoalId) ?? null)
+        : null;
+      const defaultSavingsCats = cats.filter(
+        (c) => c.type === "expense" && isSavingsBudgetCategory(c)
       );
-      setCategoryId(autoStartScan ? "" : (defaultCats[0]?.id ?? ""));
+
+      if (initialType === "transfer" && preselectedGoal) {
+        setSavingsGoalId(preselectedGoal.id);
+        const preferredDest =
+          preselectedGoal.linked_account_id &&
+          preselectedGoal.linked_account_id !== defaultSourceAcc
+            ? preselectedGoal.linked_account_id
+            : (accs.find((a) => a.id !== defaultSourceAcc)?.id ?? defaultSourceAcc);
+        setDestinationAccountId(preferredDest);
+        setCategoryId(defaultSavingsCats[0]?.id ?? "");
+        setMerchant(`Tabungan: ${preselectedGoal.name}`);
+      } else {
+        setSavingsGoalId(null);
+        setDestinationAccountId(accs[1]?.id ?? accs[0]?.id ?? "");
+        const defaultCats = cats.filter(
+          (c) => c.type === (initialType === "income" ? "income" : "expense")
+        );
+        setCategoryId(
+          initialType === "transfer" || autoStartScan
+            ? ""
+            : (defaultCats[0]?.id ?? "")
+        );
+        setMerchant("");
+      }
+
       setTxDate(new Date().toISOString().slice(0, 10));
-      setMerchant("");
       setNote("");
-      setPaymentMethod("CASH");
+      setPaymentMethod(initialType === "transfer" ? "TRANSFER" : "CASH");
       setPayerUserId(null);
       setBeneficiaryUserId(null);
       setSource(autoStartScan ? "ocr" : "manual");
       setLocalReceiptUri(null);
       setOcrReviewBanner(null);
     }
-  }, [workspace.id, editingTransaction, initialType, autoStartScan]);
+  }, [workspace.id, editingTransaction, initialType, initialSavingsGoalId, autoStartScan]);
 
   useEffect(() => {
     if (visible) {
@@ -162,6 +198,9 @@ export function TransactionComposerModal({
 
   const filteredCategories = categories.filter((c) =>
     txType === "income" ? c.type === "income" : c.type === "expense"
+  );
+  const savingsBudgetCategories = categories.filter(
+    (c) => c.type === "expense" && isSavingsBudgetCategory(c)
   );
 
   const pickAndOptionallyScan = async (fromCamera: boolean, triggerOcr: boolean) => {
@@ -277,7 +316,8 @@ export function TransactionComposerModal({
         type: txType,
         accountId,
         destinationAccountId: txType === "transfer" ? destinationAccountId : null,
-        categoryId: txType === "transfer" ? null : categoryId || null,
+        categoryId: categoryId || null,
+        savingsGoalId: txType === "transfer" ? savingsGoalId : null,
         amount,
         transactionDate: txDate,
         merchant,
@@ -335,7 +375,11 @@ export function TransactionComposerModal({
               style={[styles.typeChip, txType === t.key && styles.typeChipActive]}
               onPress={() => {
                 setTxType(t.key);
-                if (t.key !== "transfer") {
+                if (t.key === "transfer") {
+                  setCategoryId("");
+                  setPaymentMethod("TRANSFER");
+                } else {
+                  setSavingsGoalId(null);
                   const matching = categories.filter((c) =>
                     t.key === "income" ? c.type === "income" : c.type === "expense"
                   );
@@ -495,6 +539,106 @@ export function TransactionComposerModal({
                     </Text>
                   </TouchableOpacity>
                 ))}
+              </View>
+
+              {/* Integrated Savings Goal & Savings Budget Realization */}
+              <View style={styles.savingsAllocBox}>
+                <Text style={styles.savingsAllocTitle}>
+                  Realisasi Tabungan (Opsional — Otomatis Update Saldo Goal & Budget)
+                </Text>
+
+                <Text style={styles.sectionLabel}>Alokasikan ke Target Tabungan</Text>
+                <View style={styles.chipWrap}>
+                  <TouchableOpacity
+                    style={[
+                      styles.selectChip,
+                      savingsGoalId === null && styles.selectChipActive,
+                    ]}
+                    onPress={() => setSavingsGoalId(null)}
+                  >
+                    <Text
+                      style={[
+                        styles.selectChipText,
+                        savingsGoalId === null && styles.selectChipTextActive,
+                      ]}
+                    >
+                      Transfer Biasa
+                    </Text>
+                  </TouchableOpacity>
+                  {savingsGoals.map((g) => (
+                    <TouchableOpacity
+                      key={g.id}
+                      style={[
+                        styles.selectChip,
+                        savingsGoalId === g.id && styles.selectChipActive,
+                      ]}
+                      onPress={() => {
+                        setSavingsGoalId(g.id);
+                        if (g.linked_account_id && g.linked_account_id !== accountId) {
+                          setDestinationAccountId(g.linked_account_id);
+                        }
+                        if (!categoryId && savingsBudgetCategories[0]) {
+                          setCategoryId(savingsBudgetCategories[0].id);
+                        }
+                        if (!merchant.trim()) {
+                          setMerchant(`Tabungan: ${g.name}`);
+                        }
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.selectChipText,
+                          savingsGoalId === g.id && styles.selectChipTextActive,
+                        ]}
+                      >
+                        {g.name}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
+                {savingsBudgetCategories.length > 0 && (
+                  <>
+                    <Text style={styles.sectionLabel}>Hitung ke Pos Budget Tabungan</Text>
+                    <View style={styles.chipWrap}>
+                      <TouchableOpacity
+                        style={[
+                          styles.selectChip,
+                          categoryId === "" && styles.selectChipActive,
+                        ]}
+                        onPress={() => setCategoryId("")}
+                      >
+                        <Text
+                          style={[
+                            styles.selectChipText,
+                            categoryId === "" && styles.selectChipTextActive,
+                          ]}
+                        >
+                          Tidak Dihitung ke Budget
+                        </Text>
+                      </TouchableOpacity>
+                      {savingsBudgetCategories.map((cat) => (
+                        <TouchableOpacity
+                          key={cat.id}
+                          style={[
+                            styles.selectChip,
+                            categoryId === cat.id && styles.selectChipActive,
+                          ]}
+                          onPress={() => setCategoryId(cat.id)}
+                        >
+                          <Text
+                            style={[
+                              styles.selectChipText,
+                              categoryId === cat.id && styles.selectChipTextActive,
+                            ]}
+                          >
+                            {cat.name}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  </>
+                )}
               </View>
             </>
           ) : (
@@ -737,6 +881,16 @@ const styles = StyleSheet.create({
   selectChipActive: { backgroundColor: colors.primary, borderColor: colors.primary },
   selectChipText: { fontSize: 12, fontWeight: "600", color: colors.text },
   selectChipTextActive: { color: colors.white },
+  savingsAllocBox: {
+    marginTop: 6,
+    backgroundColor: "#F0FDFA",
+    borderWidth: 1,
+    borderColor: "#99F6E4",
+    borderRadius: 10,
+    padding: 10,
+    gap: 6,
+  },
+  savingsAllocTitle: { fontSize: 11, fontWeight: "700", color: "#0F766E" },
   input: {
     borderWidth: 1,
     borderColor: colors.border,

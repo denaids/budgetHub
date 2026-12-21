@@ -626,6 +626,7 @@ export interface V2TransactionRich extends V2Transaction {
   account_name: string;
   destination_account_name: string | null;
   category_name: string | null;
+  savings_goal_name: string | null;
   receipt: ReceiptRecord | null;
   items: TransactionItem[];
 }
@@ -677,7 +678,7 @@ export async function listV2Transactions(params: {
 
   const limitSql = params.limit ? `LIMIT ${Math.max(1, Math.floor(params.limit))}` : "";
 
-  const [txRows, accounts, categories, receiptRows] = await Promise.all([
+  const [txRows, accounts, categories, receiptRows, goalRows] = await Promise.all([
     db.getAllAsync<V2Transaction>(
       `SELECT t.* FROM transactions t
        WHERE ${conditions.join(" AND ")}
@@ -691,10 +692,15 @@ export async function listV2Transactions(params: {
       "SELECT * FROM receipts WHERE workspace_id = ? AND transaction_id IS NOT NULL",
       [params.workspaceId]
     ),
+    db.getAllAsync<{ id: string; name: string }>(
+      "SELECT id, name FROM savings_goals WHERE workspace_id = ?",
+      [params.workspaceId]
+    ),
   ]);
 
   const accMap = new Map(accounts.map((a) => [a.id, a.name]));
   const catMap = new Map(categories.map((c) => [c.id, c.name]));
+  const goalMap = new Map(goalRows.map((g) => [g.id, g.name]));
   const rcpMap = new Map<string, ReceiptRecord>();
   for (const r of receiptRows) {
     if (r.transaction_id) rcpMap.set(r.transaction_id, r);
@@ -712,6 +718,9 @@ export async function listV2Transactions(params: {
         ? (accMap.get(parsed.destination_account_id) ?? "Akun Tujuan")
         : null,
       category_name: parsed.category_id ? (catMap.get(parsed.category_id) ?? "Kategori") : null,
+      savings_goal_name: parsed.savings_goal_id
+        ? (goalMap.get(parsed.savings_goal_id) ?? "Target Tabungan")
+        : null,
       receipt: rcpMap.get(parsed.id) ?? null,
       items: [],
     };
@@ -726,6 +735,102 @@ export async function getTransactionItems(transactionId: string): Promise<Transa
   );
 }
 
+async function syncTransactionSavingsGoalLinkInTx(params: {
+  workspace: Workspace;
+  transactionId: string;
+  transactionDate: string;
+  newGoalId: string | null;
+  newAmount: number;
+  now: string;
+}): Promise<void> {
+  const db = await getDatabase();
+
+  // 1. Reverse any previously recorded contribution linked to this transactionId
+  const prevContribs = await db.getAllAsync<{ id: string; goal_id: string; amount: number }>(
+    "SELECT id, goal_id, amount FROM goal_contributions WHERE transaction_id = ?",
+    [params.transactionId]
+  );
+
+  for (const prev of prevContribs) {
+    await db.runAsync("DELETE FROM goal_contributions WHERE id = ?", [prev.id]);
+    const prevGoal = await db.getFirstAsync<SavingsGoal>(
+      "SELECT * FROM savings_goals WHERE id = ? AND deleted_at IS NULL",
+      [prev.goal_id]
+    );
+    if (prevGoal) {
+      const rolledBack = Math.max(
+        0,
+        toIntegerRupiah(prevGoal.current_amount ?? 0) - toIntegerRupiah(prev.amount)
+      );
+      const nextRev = prevGoal.revision + 1;
+      await db.runAsync(
+        "UPDATE savings_goals SET current_amount = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [rolledBack, nextRev, params.now, prevGoal.id]
+      );
+      // Only enqueue separate update if we aren't immediately re-applying to the same goal below
+      if (prevGoal.id !== params.newGoalId) {
+        await enqueueFamilySyncEventInTx({
+          workspaceId: params.workspace.id,
+          workspaceType: params.workspace.type,
+          entityType: "savings_goal",
+          entityId: prevGoal.id,
+          operation: "upsert",
+          revision: nextRev,
+          baseRevision: prevGoal.revision,
+          payload: {
+            ...prevGoal,
+            current_amount: rolledBack,
+            revision: nextRev,
+            updated_at: params.now,
+          },
+          now: params.now,
+        });
+      }
+    }
+  }
+
+  // 2. Apply new contribution if linked to an active savings goal
+  if (params.newGoalId && params.newAmount > 0) {
+    const targetGoal = await db.getFirstAsync<SavingsGoal>(
+      "SELECT * FROM savings_goals WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+      [params.newGoalId, params.workspace.id]
+    );
+    if (targetGoal) {
+      const intAmt = toIntegerRupiah(params.newAmount);
+      const updatedCurrent = toIntegerRupiah(targetGoal.current_amount ?? 0) + intAmt;
+      const nextRev = targetGoal.revision + 1;
+
+      await db.runAsync(
+        `INSERT INTO goal_contributions (id, goal_id, transaction_id, amount, contribution_date, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [generateUuid(), targetGoal.id, params.transactionId, intAmt, params.transactionDate, params.now]
+      );
+
+      await db.runAsync(
+        "UPDATE savings_goals SET current_amount = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [updatedCurrent, nextRev, params.now, targetGoal.id]
+      );
+
+      await enqueueFamilySyncEventInTx({
+        workspaceId: params.workspace.id,
+        workspaceType: params.workspace.type,
+        entityType: "savings_goal",
+        entityId: targetGoal.id,
+        operation: "upsert",
+        revision: nextRev,
+        baseRevision: targetGoal.revision,
+        payload: {
+          ...targetGoal,
+          current_amount: updatedCurrent,
+          revision: nextRev,
+          updated_at: params.now,
+        },
+        now: params.now,
+      });
+    }
+  }
+}
+
 export async function saveV2Transaction(params: {
   id?: string;
   workspaceId: string;
@@ -733,6 +838,7 @@ export async function saveV2Transaction(params: {
   accountId: string;
   destinationAccountId?: string | null;
   categoryId?: string | null;
+  savingsGoalId?: string | null;
   amount: number;
   transactionDate: string;
   merchant?: string;
@@ -768,7 +874,8 @@ export async function saveV2Transaction(params: {
     type: params.type,
     account_id: params.accountId,
     destination_account_id: params.type === "transfer" ? (params.destinationAccountId ?? null) : null,
-    category_id: params.type === "transfer" ? null : (params.categoryId ?? null),
+    category_id: params.categoryId ?? null,
+    savings_goal_id: params.type === "transfer" ? (params.savingsGoalId ?? null) : null,
     amount: toIntegerRupiah(params.amount),
     transaction_date: params.transactionDate,
     merchant: (params.merchant ?? "").trim(),
@@ -789,11 +896,11 @@ export async function saveV2Transaction(params: {
   await db.withTransactionAsync(async () => {
     await db.runAsync(
       `INSERT OR REPLACE INTO transactions (
-        id, workspace_id, type, account_id, destination_account_id, category_id,
+        id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
         amount, transaction_date, merchant, note, payment_method,
         payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
         created_at, updated_at, revision, origin_device_id, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       [
         tx.id,
         tx.workspace_id,
@@ -801,6 +908,7 @@ export async function saveV2Transaction(params: {
         tx.account_id,
         tx.destination_account_id,
         tx.category_id,
+        tx.savings_goal_id,
         tx.amount,
         tx.transaction_date,
         tx.merchant,
@@ -817,6 +925,15 @@ export async function saveV2Transaction(params: {
         tx.origin_device_id,
       ]
     );
+
+    await syncTransactionSavingsGoalLinkInTx({
+      workspace: ws,
+      transactionId: tx.id,
+      transactionDate: tx.transaction_date,
+      newGoalId: tx.status === "posted" && tx.type === "transfer" ? tx.savings_goal_id : null,
+      newAmount: tx.status === "posted" && tx.type === "transfer" ? tx.amount : 0,
+      now,
+    });
 
     if (params.items) {
       await db.runAsync("DELETE FROM transaction_items WHERE transaction_id = ?", [tx.id]);
@@ -926,6 +1043,15 @@ export async function softDeleteV2Transaction(
       "UPDATE transactions SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
       [now, nextRevision, now, txId]
     );
+
+    await syncTransactionSavingsGoalLinkInTx({
+      workspace: ws,
+      transactionId: txId,
+      transactionDate: existing.transaction_date,
+      newGoalId: null,
+      newAmount: 0,
+      now,
+    });
 
     if (existing.status === "posted") {
       await enqueueFamilySyncEventInTx({
@@ -1113,24 +1239,83 @@ export async function saveMonthlyBudget(params: {
   return budget;
 }
 
+export interface SavingsGoalRich extends SavingsGoal {
+  contributed_amount: number;
+  linked_account_name: string | null;
+}
+
 export async function listSavingsGoals(
   workspaceId: string
-): Promise<Array<SavingsGoal & { contributed_amount: number }>> {
+): Promise<SavingsGoalRich[]> {
   const db = await getDatabase();
-  const [goals, contribs] = await Promise.all([
+  const [goals, contribs, accounts] = await Promise.all([
     db.getAllAsync<SavingsGoal>(
-      "SELECT * FROM savings_goals WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at DESC",
+      `SELECT * FROM savings_goals
+       WHERE workspace_id = ? AND deleted_at IS NULL
+       ORDER BY CASE WHEN target_date IS NULL THEN 1 ELSE 0 END, target_date ASC, created_at DESC`,
       [workspaceId]
     ),
     db.getAllAsync<{ goal_id: string; total: number }>(
       "SELECT goal_id, SUM(amount) AS total FROM goal_contributions GROUP BY goal_id"
     ),
+    listAccounts(workspaceId, true),
   ]);
-  const contribMap = new Map(contribs.map((c) => [c.goal_id, toIntegerRupiah(c.total ?? 0)]));
-  return goals.map((g) => ({
-    ...SavingsGoalSchema.parse({ ...g, target_amount: toIntegerRupiah(g.target_amount) }),
-    contributed_amount: contribMap.get(g.id) ?? 0,
-  }));
+
+  const contribMap = new Map(
+    contribs.map((c) => [c.goal_id, toIntegerRupiah(c.total ?? 0)])
+  );
+  const accMap = new Map(accounts.map((a) => [a.id, a.name]));
+
+  return goals.map((g) => {
+    const rawCurrent =
+      typeof g.current_amount === "number"
+        ? toIntegerRupiah(g.current_amount)
+        : (contribMap.get(g.id) ?? 0);
+    const parsed = SavingsGoalSchema.parse({
+      ...g,
+      target_amount: toIntegerRupiah(g.target_amount),
+      current_amount: Math.max(0, rawCurrent),
+    });
+    return {
+      ...parsed,
+      contributed_amount: parsed.current_amount,
+      linked_account_name: parsed.linked_account_id
+        ? (accMap.get(parsed.linked_account_id) ?? null)
+        : null,
+    };
+  });
+}
+
+async function reconcileGoalContributionsInTx(
+  goalId: string,
+  targetBalance: number,
+  now: string
+): Promise<void> {
+  const db = await getDatabase();
+  const sumRow = await db.getFirstAsync<{ total: number | null }>(
+    "SELECT SUM(amount) AS total FROM goal_contributions WHERE goal_id = ?",
+    [goalId]
+  );
+  const currentContribSum = toIntegerRupiah(sumRow?.total ?? 0);
+  if (currentContribSum === targetBalance) return;
+
+  if (targetBalance > currentContribSum) {
+    await db.runAsync(
+      `INSERT INTO goal_contributions (id, goal_id, transaction_id, amount, contribution_date, created_at)
+       VALUES (?, ?, NULL, ?, ?, ?)`,
+      [generateUuid(), goalId, targetBalance - currentContribSum, now.slice(0, 10), now]
+    );
+  } else {
+    // Direct balance reduction or reset: replace contribution ledger with clean baseline entry (if > 0)
+    await db.runAsync("DELETE FROM goal_contributions WHERE goal_id = ?", [goalId]);
+    if (targetBalance > 0) {
+      await db.runAsync(
+        `INSERT INTO goal_contributions (id, goal_id, transaction_id, amount, contribution_date, created_at)
+         VALUES (?, ?, NULL, ?, ?, ?)`,
+        [generateUuid(), goalId, targetBalance, now.slice(0, 10), now]
+      );
+    }
+  }
 }
 
 export async function saveSavingsGoal(params: {
@@ -1138,23 +1323,39 @@ export async function saveSavingsGoal(params: {
   workspaceId: string;
   name: string;
   targetAmount: number;
+  currentAmount?: number;
   targetDate?: string | null;
   linkedAccountId?: string | null;
 }): Promise<SavingsGoal> {
   const db = await getDatabase();
   const ws = await getWorkspaceById(params.workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
   const now = new Date().toISOString();
+
   const existing = params.id
     ? await db.getFirstAsync<SavingsGoal>("SELECT * FROM savings_goals WHERE id = ?", [params.id])
     : null;
   const baseRevision = existing?.revision ?? 0;
+
+  const cleanTargetDate =
+    params.targetDate && params.targetDate.trim() ? params.targetDate.trim() : null;
+  const resolvedCurrent =
+    params.currentAmount !== undefined
+      ? toIntegerRupiah(params.currentAmount)
+      : toIntegerRupiah(existing?.current_amount ?? 0);
+
+  if (resolvedCurrent < 0) {
+    throw new Error("Saldo tabungan tidak boleh negatif.");
+  }
 
   const goal = SavingsGoalSchema.parse({
     id: existing?.id ?? generateUuid(),
     workspace_id: ws.id,
     name: params.name.trim(),
     target_amount: toIntegerRupiah(params.targetAmount),
-    target_date: params.targetDate ?? null,
+    current_amount: resolvedCurrent,
+    target_date: cleanTargetDate,
     linked_account_id: params.linkedAccountId ?? null,
     created_at: existing?.created_at ?? now,
     updated_at: now,
@@ -1165,14 +1366,15 @@ export async function saveSavingsGoal(params: {
   await db.withTransactionAsync(async () => {
     await db.runAsync(
       `INSERT OR REPLACE INTO savings_goals (
-        id, workspace_id, name, target_amount, target_date, linked_account_id,
+        id, workspace_id, name, target_amount, current_amount, target_date, linked_account_id,
         created_at, updated_at, revision, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       [
         goal.id,
         goal.workspace_id,
         goal.name,
         goal.target_amount,
+        goal.current_amount,
         goal.target_date,
         goal.linked_account_id,
         goal.created_at,
@@ -1180,6 +1382,8 @@ export async function saveSavingsGoal(params: {
         goal.revision,
       ]
     );
+
+    await reconcileGoalContributionsInTx(goal.id, goal.current_amount, now);
 
     await enqueueFamilySyncEventInTx({
       workspaceId: ws.id,
@@ -1192,29 +1396,138 @@ export async function saveSavingsGoal(params: {
       payload: goal,
       now,
     });
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: existing ? "savings_goal.update" : "savings_goal.create",
+      entityType: "savings_goal",
+      entityId: goal.id,
+      now,
+    });
   });
 
   return goal;
 }
 
+export async function updateSavingsGoalBalance(params: {
+  workspaceId: string;
+  goalId: string;
+  mode: "set" | "add" | "subtract";
+  amount: number;
+}): Promise<SavingsGoal> {
+  const db = await getDatabase();
+  const existing = await db.getFirstAsync<SavingsGoal>(
+    "SELECT * FROM savings_goals WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+    [params.goalId, params.workspaceId]
+  );
+  if (!existing) {
+    throw new Error("Target tabungan tidak ditemukan.");
+  }
+
+  const intInput = toIntegerRupiah(params.amount);
+  if (params.mode === "set" && intInput < 0) {
+    throw new Error("Saldo tabungan tidak boleh negatif.");
+  }
+  if ((params.mode === "add" || params.mode === "subtract") && intInput <= 0) {
+    throw new Error("Nominal perubahan saldo harus lebih dari 0.");
+  }
+
+  const prevBalance = toIntegerRupiah(existing.current_amount ?? 0);
+  const nextBalance =
+    params.mode === "set"
+      ? intInput
+      : params.mode === "add"
+        ? prevBalance + intInput
+        : prevBalance - intInput;
+
+  if (nextBalance < 0) {
+    throw new Error("Nominal pengurangan melebihi saldo tabungan saat ini.");
+  }
+
+  return saveSavingsGoal({
+    id: existing.id,
+    workspaceId: params.workspaceId,
+    name: existing.name,
+    targetAmount: existing.target_amount,
+    currentAmount: nextBalance,
+    targetDate: existing.target_date,
+    linkedAccountId: existing.linked_account_id,
+  });
+}
+
+export async function softDeleteSavingsGoal(
+  workspaceId: string,
+  goalId: string
+): Promise<void> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const existing = await db.getFirstAsync<SavingsGoal>(
+    "SELECT * FROM savings_goals WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+    [goalId, workspaceId]
+  );
+  if (!existing) return;
+
+  const nextRevision = existing.revision + 1;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE savings_goals SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+      [now, nextRevision, now, goalId]
+    );
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "savings_goal",
+      entityId: goalId,
+      operation: "delete",
+      revision: nextRevision,
+      baseRevision: existing.revision,
+      payload: {
+        ...existing,
+        revision: nextRevision,
+        updated_at: now,
+        deleted_at: now,
+      },
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: "savings_goal.soft_delete",
+      entityType: "savings_goal",
+      entityId: goalId,
+      now,
+    });
+  });
+}
+
 export async function addGoalContribution(params: {
   goalId: string;
   amount: number;
-  contributionDate?: string;
+  workspaceId?: string;
 }): Promise<void> {
   const db = await getDatabase();
-  const now = new Date().toISOString();
-  await db.runAsync(
-    `INSERT INTO goal_contributions (id, goal_id, transaction_id, amount, contribution_date, created_at)
-     VALUES (?, ?, NULL, ?, ?, ?)`,
-    [
-      generateUuid(),
-      params.goalId,
-      toIntegerRupiah(params.amount),
-      params.contributionDate ?? now.slice(0, 10),
-      now,
-    ]
+  const row = await db.getFirstAsync<{ workspace_id: string }>(
+    "SELECT workspace_id FROM savings_goals WHERE id = ?",
+    [params.goalId]
   );
+  const wsId = params.workspaceId ?? row?.workspace_id;
+  if (!wsId) return;
+  await updateSavingsGoalBalance({
+    workspaceId: wsId,
+    goalId: params.goalId,
+    mode: "add",
+    amount: params.amount,
+  });
 }
 
 export interface WorkspaceDashboardData {
