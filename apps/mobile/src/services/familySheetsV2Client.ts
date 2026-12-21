@@ -1,0 +1,446 @@
+import {
+  FAMILY_SHEETS_V2_VERSION,
+  FAMILY_SHEET_V2_HEADERS,
+  FAMILY_SHEET_V2_TABS,
+  SyncEventEnvelopeSchema,
+  type SyncEventEnvelope,
+} from "@budget-hub/shared";
+import type {
+  FamilySheetRepository,
+  FamilySheetSnapshotProjection,
+  PullChangeLogResult,
+} from "./adapters";
+import { getValidGoogleAccessToken } from "./googleAuthMobile";
+import { getIntegrationConfig, saveIntegrationConfig } from "./integrationConfig";
+
+const SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets";
+
+async function sheetsV2Fetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = await getValidGoogleAccessToken();
+  const res = await fetch(`${SHEETS_API_BASE}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (!res.ok) {
+    const body = await res.text();
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        `GOOGLE_PERMISSION_ERROR (${res.status}): Izin akses Google Spreadsheet ditolak atau kedaluwarsa.`
+      );
+    }
+    if (res.status === 429) {
+      throw new Error("GOOGLE_RATE_LIMIT (429): Kuota Google Sheets tercapai, coba sesaat lagi.");
+    }
+    throw new Error(`Google Sheets API (${res.status}): ${body.slice(0, 180)}`);
+  }
+
+  return (await res.json()) as T;
+}
+
+async function requireConfiguredSpreadsheetId(): Promise<string> {
+  const cfg = await getIntegrationConfig();
+  if (!cfg.googleSheetId) {
+    throw new Error(
+      "Spreadsheet Keluarga belum dihubungkan. Buat atau masukkan Google Sheet ID di tab Family / Pengaturan."
+    );
+  }
+  return cfg.googleSheetId;
+}
+
+export async function createFamilySpreadsheetV2Mobile(
+  title = "Budget-Hub Family Workspace"
+): Promise<{ spreadsheetId: string }> {
+  const created = await sheetsV2Fetch<{ spreadsheetId: string }>("", {
+    method: "POST",
+    body: JSON.stringify({
+      properties: { title },
+    }),
+  });
+  await saveIntegrationConfig({ googleSheetId: created.spreadsheetId });
+  return { spreadsheetId: created.spreadsheetId };
+}
+
+export class GoogleFamilySheetRepository implements FamilySheetRepository {
+  async ensureFamilySchema(
+    workspaceId: string,
+    workspaceName: string
+  ): Promise<{ spreadsheetId: string }> {
+    const spreadsheetId = await requireConfiguredSpreadsheetId();
+    const meta = await sheetsV2Fetch<{
+      sheets?: Array<{ properties?: { title?: string } }>;
+    }>(`/${encodeURIComponent(spreadsheetId)}`);
+
+    const existingTitles = new Set(
+      (meta.sheets ?? []).map((s) => s.properties?.title ?? "")
+    );
+
+    const missingTabs = Object.values(FAMILY_SHEET_V2_TABS).filter(
+      (t) => !existingTitles.has(t)
+    );
+
+    if (missingTabs.length > 0) {
+      await sheetsV2Fetch(`/${encodeURIComponent(spreadsheetId)}:batchUpdate`, {
+        method: "POST",
+        body: JSON.stringify({
+          requests: missingTabs.map((title) => ({
+            addSheet: { properties: { title } },
+          })),
+        }),
+      });
+    }
+
+    // Batch-check headers across all v2 tabs
+    const ranges = Object.values(FAMILY_SHEET_V2_TABS)
+      .map((t) => `ranges=${encodeURIComponent(`${t}!A1:Z1`)}`)
+      .join("&");
+    const batchHeaders = await sheetsV2Fetch<{
+      valueRanges?: Array<{ range?: string; values?: string[][] }>;
+    }>(`/${encodeURIComponent(spreadsheetId)}/values:batchGet?${ranges}`);
+
+    const updates: Array<{ range: string; values: string[][] }> = [];
+    const tabList = Object.values(FAMILY_SHEET_V2_TABS);
+
+    tabList.forEach((tabName, idx) => {
+      const existingHeader = batchHeaders.valueRanges?.[idx]?.values?.[0];
+      if (!existingHeader || existingHeader.length === 0) {
+        updates.push({
+          range: `${tabName}!A1`,
+          values: [FAMILY_SHEET_V2_HEADERS[tabName]],
+        });
+      }
+    });
+
+    if (updates.length > 0) {
+      await sheetsV2Fetch(
+        `/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            valueInputOption: "RAW",
+            data: updates,
+          }),
+        }
+      );
+    }
+
+    // Validate or initialize _meta rows
+    const metaRowsRes = await sheetsV2Fetch<{ values?: string[][] }>(
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent("_meta!A2:C10")}`
+    );
+    const metaMap = new Map<string, string>();
+    for (const r of metaRowsRes.values ?? []) {
+      if (r[0]) metaMap.set(r[0], r[1] ?? "");
+    }
+
+    if (metaMap.has("schema_version")) {
+      const remoteVer = Number(metaMap.get("schema_version"));
+      if (Number.isFinite(remoteVer) && remoteVer > FAMILY_SHEETS_V2_VERSION) {
+        throw new Error(
+          `Versi skema Spreadsheet (${remoteVer}) lebih baru dari aplikasi ini (v${FAMILY_SHEETS_V2_VERSION}). Harap perbarui aplikasi.`
+        );
+      }
+    } else {
+      const now = new Date().toISOString();
+      await sheetsV2Fetch(
+        `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent("_meta!A2")}:append?valueInputOption=RAW`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            values: [
+              ["schema_version", String(FAMILY_SHEETS_V2_VERSION), now],
+              ["workspace_id", workspaceId, now],
+              ["workspace_name", workspaceName, now],
+            ],
+          }),
+        }
+      );
+    }
+
+    return { spreadsheetId };
+  }
+
+  async appendEventsToChangeLog(
+    events: readonly SyncEventEnvelope[]
+  ): Promise<{ appended: number; deduplicated: number }> {
+    if (events.length === 0) return { appended: 0, deduplicated: 0 };
+    const spreadsheetId = await requireConfiguredSpreadsheetId();
+
+    // Check existing event IDs in ChangeLog!A2:A for idempotent retry after network timeout
+    const existingIdsRes = await sheetsV2Fetch<{ values?: string[][] }>(
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent("ChangeLog!A2:A")}`
+    );
+    const existingEventIds = new Set(
+      (existingIdsRes.values ?? []).map((r) => r[0]).filter(Boolean)
+    );
+
+    const freshEvents = events.filter((ev) => !existingEventIds.has(ev.eventId));
+    const deduplicated = events.length - freshEvents.length;
+
+    if (freshEvents.length > 0) {
+      const rows = freshEvents.map((ev) => [
+        ev.eventId,
+        ev.workspaceId,
+        ev.entityType,
+        ev.entityId,
+        ev.operation,
+        String(ev.revision),
+        String(ev.baseRevision),
+        ev.originDeviceId,
+        ev.actorUserId,
+        ev.occurredAt,
+        String(ev.schemaVersion),
+        ev.payloadJson,
+      ]);
+
+      await sheetsV2Fetch(
+        `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent("ChangeLog!A:L")}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+        {
+          method: "POST",
+          body: JSON.stringify({ values: rows }),
+        }
+      );
+    }
+
+    return { appended: freshEvents.length, deduplicated };
+  }
+
+  async pullEventsFromChangeLog(
+    fromRowCursor: number,
+    batchSize = 200
+  ): Promise<PullChangeLogResult> {
+    const spreadsheetId = await requireConfiguredSpreadsheetId();
+    const startRow = Math.max(2, Math.floor(fromRowCursor));
+    const endRow = startRow + Math.max(10, batchSize) - 1;
+
+    const res = await sheetsV2Fetch<{ values?: unknown[][] }>(
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`ChangeLog!A${startRow}:L${endRow}`)}`
+    );
+
+    const rawRows = res.values ?? [];
+    if (rawRows.length === 0) {
+      return {
+        events: [],
+        nextCursorRow: startRow,
+        skippedMalformedCount: 0,
+      };
+    }
+
+    const validEvents: SyncEventEnvelope[] = [];
+    let skippedMalformedCount = 0;
+
+    for (const row of rawRows) {
+      if (!row || !row[0]) {
+        skippedMalformedCount += 1;
+        continue;
+      }
+      const candidate = {
+        eventId: String(row[0] ?? ""),
+        workspaceId: String(row[1] ?? ""),
+        entityType: String(row[2] ?? ""),
+        entityId: String(row[3] ?? ""),
+        operation: String(row[4] ?? ""),
+        revision: Number(row[5]),
+        baseRevision: Number(row[6] ?? 0),
+        originDeviceId: String(row[7] ?? ""),
+        actorUserId: String(row[8] ?? ""),
+        occurredAt: String(row[9] ?? ""),
+        schemaVersion: Number(row[10] ?? 2),
+        payloadJson: String(row[11] ?? "{}"),
+      };
+
+      const parsed = SyncEventEnvelopeSchema.safeParse(candidate);
+      if (parsed.success) {
+        validEvents.push(parsed.data);
+      } else {
+        skippedMalformedCount += 1;
+      }
+    }
+
+    return {
+      events: validEvents,
+      nextCursorRow: startRow + rawRows.length,
+      skippedMalformedCount,
+    };
+  }
+
+  /**
+   * Projects latest materialized views onto human-readable entity tabs using batchUpdate
+   * while `ChangeLog` remains the authoritative append-only sync event log.
+   */
+  async projectSnapshotTabs(snapshot: FamilySheetSnapshotProjection): Promise<void> {
+    const spreadsheetId = await requireConfiguredSpreadsheetId();
+
+    const clearRanges = [
+      FAMILY_SHEET_V2_TABS.MEMBERS,
+      FAMILY_SHEET_V2_TABS.ACCOUNTS,
+      FAMILY_SHEET_V2_TABS.CATEGORIES,
+      FAMILY_SHEET_V2_TABS.TRANSACTIONS,
+      FAMILY_SHEET_V2_TABS.BUDGETS,
+      FAMILY_SHEET_V2_TABS.BUDGET_LINES,
+      FAMILY_SHEET_V2_TABS.SAVINGS_GOALS,
+    ].map((t) => `${t}!A2:Z`);
+
+    await sheetsV2Fetch(
+      `/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+      {
+        method: "POST",
+        body: JSON.stringify({ ranges: clearRanges }),
+      }
+    );
+
+    const data: Array<{ range: string; values: (string | number)[][] }> = [];
+
+    if (snapshot.members.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.MEMBERS}!A2`,
+        values: snapshot.members.map((m) => [
+          m.id,
+          m.workspace_id,
+          m.user_id,
+          m.display_name,
+          m.email,
+          m.role,
+          m.status,
+          m.joined_at ?? "",
+          m.updated_at,
+        ]),
+      });
+    }
+
+    if (snapshot.accounts.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.ACCOUNTS}!A2`,
+        values: snapshot.accounts.map((a) => [
+          a.id,
+          a.workspace_id,
+          a.name,
+          a.type,
+          a.opening_balance,
+          a.is_archived ? "TRUE" : "FALSE",
+          a.revision,
+          a.updated_at,
+          a.deleted_at ?? "",
+        ]),
+      });
+    }
+
+    if (snapshot.categories.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.CATEGORIES}!A2`,
+        values: snapshot.categories.map((c) => [
+          c.id,
+          c.workspace_id,
+          c.group_name,
+          c.name,
+          c.type,
+          c.parent_id ?? "",
+          c.icon,
+          c.color ?? "",
+          c.is_system ? "TRUE" : "FALSE",
+          c.is_archived ? "TRUE" : "FALSE",
+          c.revision,
+          c.updated_at,
+          c.deleted_at ?? "",
+        ]),
+      });
+    }
+
+    if (snapshot.transactions.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.TRANSACTIONS}!A2`,
+        values: snapshot.transactions.map((t) => [
+          t.id,
+          t.workspace_id,
+          t.type,
+          t.account_id ?? "",
+          t.destination_account_id ?? "",
+          t.category_id ?? "",
+          t.amount,
+          t.transaction_date,
+          t.merchant,
+          t.note,
+          t.payment_method,
+          t.payer_user_id ?? "",
+          t.beneficiary_user_id ?? "",
+          t.source,
+          t.status,
+          t.created_by_user_id,
+          t.revision,
+          t.origin_device_id,
+          t.created_at,
+          t.updated_at,
+          t.deleted_at ?? "",
+        ]),
+      });
+    }
+
+    if (snapshot.budgets.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.BUDGETS}!A2`,
+        values: snapshot.budgets.map((b) => [
+          b.id,
+          b.workspace_id,
+          b.name,
+          b.period_type,
+          b.period_start,
+          b.period_end,
+          b.revision,
+          b.updated_at,
+          b.deleted_at ?? "",
+        ]),
+      });
+    }
+
+    if (snapshot.budgetLines.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.BUDGET_LINES}!A2`,
+        values: snapshot.budgetLines.map((l) => [
+          l.id,
+          l.budget_id,
+          l.category_id,
+          l.amount,
+          l.notes,
+          l.updated_at,
+        ]),
+      });
+    }
+
+    if (snapshot.savingsGoals.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.SAVINGS_GOALS}!A2`,
+        values: snapshot.savingsGoals.map((g) => [
+          g.id,
+          g.workspace_id,
+          g.name,
+          g.target_amount,
+          g.target_date ?? "",
+          g.linked_account_id ?? "",
+          g.revision,
+          g.updated_at,
+          g.deleted_at ?? "",
+        ]),
+      });
+    }
+
+    if (data.length > 0) {
+      await sheetsV2Fetch(
+        `/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            valueInputOption: "RAW",
+            data,
+          }),
+        }
+      );
+    }
+  }
+}
+
+export const defaultFamilySheetRepository: FamilySheetRepository =
+  new GoogleFamilySheetRepository();

@@ -1,5 +1,6 @@
 import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
+import { upsertSignedInGoogleUser } from "../db/repositories";
 import {
   clearGoogleTokens,
   getGoogleTokens,
@@ -16,11 +17,23 @@ export const GOOGLE_DISCOVERY: AuthSession.DiscoveryDocument = {
   revocationEndpoint: "https://oauth2.googleapis.com/revoke",
 };
 
-export const GOOGLE_OAUTH_SCOPES = [
-  "https://www.googleapis.com/auth/spreadsheets",
-  "https://www.googleapis.com/auth/drive",
-  "https://www.googleapis.com/auth/userinfo.email",
-];
+/**
+ * Minimum OAuth scopes by default (`drive.file` instead of full `drive`).
+ * Users joining an existing shared Drive folder created outside the app can opt into `drive` in Settings.
+ */
+export function buildGoogleOAuthScopes(useFullDriveScope = false): string[] {
+  return [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/spreadsheets",
+    useFullDriveScope
+      ? "https://www.googleapis.com/auth/drive"
+      : "https://www.googleapis.com/auth/drive.file",
+  ];
+}
+
+export const GOOGLE_OAUTH_SCOPES = buildGoogleOAuthScopes(false);
 
 export function getGoogleRedirectUri(): string {
   return AuthSession.makeRedirectUri({
@@ -28,12 +41,42 @@ export function getGoogleRedirectUri(): string {
   });
 }
 
+export interface GoogleUserIdentity {
+  subject: string;
+  email: string;
+  name: string;
+  picture: string | null;
+}
+
+export async function fetchGoogleUserIdentity(
+  accessToken: string
+): Promise<GoogleUserIdentity> {
+  const res = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    return { subject: "", email: "", name: "", picture: null };
+  }
+  const data = (await res.json()) as {
+    sub?: string;
+    email?: string;
+    name?: string;
+    picture?: string;
+  };
+  return {
+    subject: data.sub ?? "",
+    email: data.email ?? "",
+    name: data.name ?? data.email ?? "",
+    picture: data.picture ?? null,
+  };
+}
+
 export async function exchangeGoogleCodeForTokens(params: {
   code: string;
   codeVerifier: string;
   clientId: string;
   redirectUri: string;
-}): Promise<{ email: string }> {
+}): Promise<{ email: string; subject: string }> {
   const tokenRes = await AuthSession.exchangeCodeAsync(
     {
       clientId: params.clientId,
@@ -56,75 +99,81 @@ export async function exchangeGoogleCodeForTokens(params: {
     expiresInSeconds: tokenRes.expiresIn ?? 3600,
   });
 
-  const email = await fetchGoogleUserEmail(tokenRes.accessToken);
-  await saveIntegrationConfig({ googleUserEmail: email });
-  return { email };
-}
-
-export async function fetchGoogleUserEmail(accessToken: string): Promise<string> {
-  const res = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-    headers: { Authorization: `Bearer ${accessToken}` },
+  const identity = await fetchGoogleUserIdentity(tokenRes.accessToken);
+  await saveIntegrationConfig({
+    googleUserEmail: identity.email,
+    googleUserSubject: identity.subject,
   });
-  if (!res.ok) return "";
-  const data = (await res.json()) as { email?: string };
-  return data.email ?? "";
+
+  if (identity.subject) {
+    await upsertSignedInGoogleUser({
+      googleSubject: identity.subject,
+      email: identity.email,
+      displayName: identity.name,
+      photoUrl: identity.picture,
+    });
+  }
+
+  return { email: identity.email, subject: identity.subject };
 }
 
 export async function getValidGoogleAccessToken(): Promise<string> {
   const { accessToken, refreshToken, expiresAt } = await getGoogleTokens();
   if (!accessToken && !refreshToken) {
     throw new Error(
-      "Belum login akun Google. Buka tab Panduan -> Pengaturan Integrasi untuk login Google."
+      "GOOGLE_AUTH_REQUIRED: Belum login akun Google. Buka menu Pengaturan untuk menghubungkan akun Google."
     );
   }
 
-  // Masih valid (> 60 detik sebelum kedaluwarsa)
   if (accessToken && expiresAt > Date.now() + 60_000) {
     return accessToken;
   }
 
   if (!refreshToken) {
     throw new Error(
-      "Sesi Google telah berakhir. Silakan login ulang di menu Panduan -> Pengaturan Integrasi."
+      "GOOGLE_AUTH_EXPIRED: Sesi izin Google telah berakhir. Silakan login ulang di menu Pengaturan."
     );
   }
 
   const config = await getIntegrationConfig();
   if (!config.googleClientId) {
-    throw new Error("Google OAuth Client ID belum diisi di Pengaturan Integrasi.");
+    throw new Error("Google OAuth Client ID belum diisi di menu Pengaturan.");
   }
 
-  const refreshed = await AuthSession.refreshAsync(
-    {
-      clientId: config.googleClientId,
-      refreshToken,
-    },
-    GOOGLE_DISCOVERY
-  );
+  try {
+    const refreshed = await AuthSession.refreshAsync(
+      {
+        clientId: config.googleClientId,
+        refreshToken,
+      },
+      GOOGLE_DISCOVERY
+    );
 
-  if (!refreshed.accessToken) {
-    throw new Error("Gagal memperbarui token Google. Silakan login ulang.");
+    if (!refreshed.accessToken) {
+      throw new Error("Access token kosong.");
+    }
+
+    await saveGoogleTokens({
+      accessToken: refreshed.accessToken,
+      refreshToken: refreshed.refreshToken ?? refreshToken,
+      expiresInSeconds: refreshed.expiresIn ?? 3600,
+    });
+
+    return refreshed.accessToken;
+  } catch {
+    throw new Error(
+      "GOOGLE_AUTH_EXPIRED: Akses Google kedaluwarsa atau telah dicabut. Silakan otorisasi ulang di Pengaturan."
+    );
   }
-
-  await saveGoogleTokens({
-    accessToken: refreshed.accessToken,
-    refreshToken: refreshed.refreshToken ?? refreshToken,
-    expiresInSeconds: refreshed.expiresIn ?? 3600,
-  });
-
-  return refreshed.accessToken;
 }
 
 export async function signOutGoogle(): Promise<void> {
   const { accessToken } = await getGoogleTokens();
   if (accessToken) {
     try {
-      await AuthSession.revokeAsync(
-        { token: accessToken },
-        GOOGLE_DISCOVERY
-      );
+      await AuthSession.revokeAsync({ token: accessToken }, GOOGLE_DISCOVERY);
     } catch {
-      // Abaikan error revoke jaringan, tetap bersihkan token lokal
+      // Abaikan error jaringan saat revoke, tetap bersihkan kredensial lokal
     }
   }
   await clearGoogleTokens();

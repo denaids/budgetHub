@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
-import { getSyncMeta, setSyncMeta } from "../db/database";
-
-const PIN_META_KEY = "app_pin";
+import {
+  clearAppPin,
+  hasAppPinConfigured,
+  saveAppPin,
+} from "../services/integrationConfig";
 
 export function PinLockCard() {
   const [hasPin, setHasPin] = useState(false);
@@ -10,8 +12,8 @@ export function PinLockCard() {
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const loadPinStatus = useCallback(async () => {
-    const saved = await getSyncMeta(PIN_META_KEY);
-    setHasPin(Boolean(saved));
+    const active = await hasAppPinConfigured();
+    setHasPin(active);
   }, []);
 
   useEffect(() => {
@@ -19,28 +21,27 @@ export function PinLockCard() {
   }, [loadPinStatus]);
 
   const handleSavePin = async () => {
-    const clean = pinInput.trim();
-    if (!/^\d{4,6}$/.test(clean)) {
-      setFeedback("PIN harus berupa 4 hingga 6 digit angka.");
-      return;
+    try {
+      await saveAppPin(pinInput);
+      setPinInput("");
+      setHasPin(true);
+      setFeedback("PIN keamanan berhasil disimpan terenkripsi (salted hash di SecureStore).");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Gagal menyimpan PIN.");
     }
-    await setSyncMeta(PIN_META_KEY, clean);
-    setPinInput("");
-    setHasPin(true);
-    setFeedback("PIN keamanan keluarga berhasil diaktifkan.");
   };
 
   const handleDisablePin = async () => {
-    await setSyncMeta(PIN_META_KEY, "");
+    await clearAppPin();
     setPinInput("");
     setHasPin(false);
-    setFeedback("Kunci PIN lokal dinonaktifkan.");
+    setFeedback("Kunci PIN aplikasi dinonaktifkan.");
   };
 
   return (
     <View style={styles.card}>
       <View style={styles.topRow}>
-        <Text style={styles.cardTitle}>Keamanan PIN Aplikasi</Text>
+        <Text style={styles.cardTitle}>Keamanan Kunci PIN Aplikasi</Text>
         <View style={[styles.badge, { backgroundColor: hasPin ? "#DCFCE7" : "#F1F5F9" }]}>
           <Text style={[styles.badgeText, { color: hasPin ? "#166534" : "#475569" }]}>
             {hasPin ? "Aktif" : "Nonaktif"}
@@ -48,7 +49,7 @@ export function PinLockCard() {
         </View>
       </View>
       <Text style={styles.cardHint}>
-        Aktifkan PIN 4–6 digit untuk mengunci aplikasi saat dibuka di HP.
+        PIN disimpan sebagai hash bergaram di SecureStore (tidak pernah disimpan plaintext di SQLite).
       </Text>
 
       <TextInput
@@ -91,7 +92,7 @@ const styles = StyleSheet.create({
   cardTitle: { fontSize: 16, fontWeight: "700", color: "#0F172A" },
   badge: { paddingHorizontal: 10, paddingVertical: 3, borderRadius: 999 },
   badgeText: { fontSize: 11, fontWeight: "700" },
-  cardHint: { fontSize: 13, color: "#475569", lineHeight: 19 },
+  cardHint: { fontSize: 12, color: "#475569", lineHeight: 18 },
   input: {
     borderWidth: 1,
     borderColor: "#CBD5E1",
@@ -118,5 +119,5 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
-  feedback: { fontSize: 12, color: "#1E40AF" },
+  feedback: { fontSize: 12, color: "#0B4F9C", marginTop: 4 },
 });

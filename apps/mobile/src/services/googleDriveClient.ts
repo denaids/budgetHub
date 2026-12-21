@@ -33,10 +33,10 @@ async function findOrCreateFolderMobile(name: string, parentId?: string): Promis
     }
   );
   if (!searchRes.ok) {
-    throw new Error(`Google Drive search (${searchRes.status}): ${await searchRes.text()}`);
+    throw new Error(`Google Drive search (${searchRes.status})`);
   }
   const searchData = (await searchRes.json()) as { files?: { id?: string; name?: string }[] };
-  if (searchData.files && searchData.files.length > 0 && searchData.files[0].id) {
+  if (searchData.files && searchData.files.length > 0 && searchData.files[0]?.id) {
     return searchData.files[0].id;
   }
 
@@ -57,7 +57,7 @@ async function findOrCreateFolderMobile(name: string, parentId?: string): Promis
     body: JSON.stringify(body),
   });
   if (!createRes.ok) {
-    throw new Error(`Google Drive create folder (${createRes.status}): ${await createRes.text()}`);
+    throw new Error(`Google Drive create folder (${createRes.status})`);
   }
   const created = (await createRes.json()) as { id?: string };
   if (!created.id) {
@@ -67,7 +67,7 @@ async function findOrCreateFolderMobile(name: string, parentId?: string): Promis
 }
 
 export async function createRootBudgetFolderMobile(
-  folderName = "Budget-Hub-Struk"
+  folderName = "Budget-Hub-Family"
 ): Promise<string> {
   const folderId = await findOrCreateFolderMobile(folderName);
   await saveIntegrationConfig({ googleDriveFolderId: folderId });
@@ -84,7 +84,7 @@ export async function uploadReceiptEvidenceMobile(params: {
   const cfg = await getIntegrationConfig();
   if (!cfg.googleDriveFolderId) {
     throw new Error(
-      "Google Drive Folder ID belum diisi. Atur atau buat folder di tab Panduan -> Pengaturan Integrasi."
+      "Google Drive Folder ID belum diatur. Buat atau isi Folder ID di menu Pengaturan."
     );
   }
 
@@ -131,7 +131,7 @@ export async function uploadReceiptEvidenceMobile(params: {
   );
 
   if (!uploadRes.ok) {
-    throw new Error(`Google Drive upload (${uploadRes.status}): ${await uploadRes.text()}`);
+    throw new Error(`Google Drive upload (${uploadRes.status})`);
   }
 
   const uploaded = (await uploadRes.json()) as { id?: string; webViewLink?: string };
@@ -139,6 +139,109 @@ export async function uploadReceiptEvidenceMobile(params: {
     fileId: uploaded.id ?? "",
     webViewLink: uploaded.webViewLink ?? "",
   };
+}
+
+export interface DriveBackupFileItem {
+  id: string;
+  name: string;
+  createdTime: string;
+  size: number;
+}
+
+export async function uploadEncryptedBackupToDriveMobile(params: {
+  fileName: string;
+  encryptedJson: string;
+}): Promise<{ fileId: string; name: string }> {
+  const cfg = await getIntegrationConfig();
+  const rootFolderId =
+    cfg.googleDriveFolderId || (await createRootBudgetFolderMobile("Budget-Hub-Family"));
+  const backupsFolderId = await findOrCreateFolderMobile("Backups", rootFolderId);
+
+  const token = await getValidGoogleAccessToken();
+  const boundary = `bhbak_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const metadataPart = JSON.stringify({
+    name: params.fileName,
+    parents: [backupsFolderId],
+    mimeType: "application/json",
+  });
+
+  const multipartBody = [
+    `--${boundary}`,
+    "Content-Type: application/json; charset=UTF-8",
+    "",
+    metadataPart,
+    `--${boundary}`,
+    "Content-Type: application/json; charset=UTF-8",
+    "",
+    params.encryptedJson,
+    `--${boundary}--`,
+  ].join("\r\n");
+
+  const res = await fetch(
+    `${DRIVE_UPLOAD_BASE}?uploadType=multipart&fields=${encodeURIComponent("id, name")}`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }
+  );
+
+  if (!res.ok) {
+    throw new Error(`Gagal mengunggah backup terenkripsi ke Google Drive (${res.status}).`);
+  }
+
+  const data = (await res.json()) as { id?: string; name?: string };
+  return {
+    fileId: data.id ?? "",
+    name: data.name ?? params.fileName,
+  };
+}
+
+export async function listEncryptedBackupsFromDriveMobile(): Promise<DriveBackupFileItem[]> {
+  const cfg = await getIntegrationConfig();
+  if (!cfg.googleDriveFolderId) return [];
+
+  const backupsFolderId = await findOrCreateFolderMobile("Backups", cfg.googleDriveFolderId);
+  const token = await getValidGoogleAccessToken();
+  const query = `'${backupsFolderId}' in parents and trashed=false and name contains '.bhbak.json'`;
+
+  const res = await fetch(
+    `${DRIVE_API_BASE}?q=${encodeURIComponent(query)}&orderBy=createdTime desc&pageSize=10&fields=${encodeURIComponent("files(id, name, createdTime, size)")}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+
+  if (!res.ok) {
+    throw new Error(`Gagal membaca daftar backup Drive (${res.status}).`);
+  }
+
+  const data = (await res.json()) as {
+    files?: Array<{ id?: string; name?: string; createdTime?: string; size?: string }>;
+  };
+
+  return (data.files ?? [])
+    .filter((f) => f.id)
+    .map((f) => ({
+      id: f.id!,
+      name: f.name ?? "backup.bhbak.json",
+      createdTime: f.createdTime ?? "",
+      size: Number(f.size) || 0,
+    }));
+}
+
+export async function downloadEncryptedBackupFromDriveMobile(fileId: string): Promise<string> {
+  const token = await getValidGoogleAccessToken();
+  const res = await fetch(`${DRIVE_API_BASE}/${encodeURIComponent(fileId)}?alt=media`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    throw new Error(`Gagal mengunduh file backup dari Drive (${res.status}).`);
+  }
+  return res.text();
 }
 
 export async function getDriveReceiptImageSourceMobile(

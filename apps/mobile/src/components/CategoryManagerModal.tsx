@@ -1,4 +1,4 @@
-import type { Category, CategoryType } from "@budget-hub/shared";
+import type { V2Category, V2CategoryType } from "@budget-hub/shared";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
@@ -11,8 +11,12 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import { listLocalCategories, type LocalCategoryRow } from "../db/queries";
-import { runFullSync, saveCategoryOffline } from "../db/syncService";
+import {
+  deleteOrArchiveV2Category,
+  getActiveWorkspace,
+  listV2Categories,
+  saveV2Category,
+} from "../db/repositories";
 import { colors } from "../theme/colors";
 
 const PRESET_GROUPS = [
@@ -27,43 +31,46 @@ const PRESET_GROUPS = [
   "Pemasukan",
 ];
 
-const CATEGORY_TYPES: { key: CategoryType; label: string }[] = [
-  { key: "EXPENSE", label: "Pengeluaran" },
-  { key: "SAVING", label: "Tabungan" },
-  { key: "INCOME", label: "Pemasukan" },
+const CATEGORY_TYPES: { key: V2CategoryType; label: string }[] = [
+  { key: "expense", label: "Pengeluaran" },
+  { key: "income", label: "Pemasukan" },
 ];
 
 interface CategoryManagerModalProps {
   visible: boolean;
+  workspaceId?: string;
   onClose: () => void;
   onChanged: () => void;
 }
 
 export function CategoryManagerModal({
   visible,
+  workspaceId,
   onClose,
   onChanged,
 }: CategoryManagerModalProps) {
-  const [items, setItems] = useState<LocalCategoryRow[]>([]);
+  const [resolvedWsId, setResolvedWsId] = useState<string>(workspaceId ?? "");
+  const [items, setItems] = useState<V2Category[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Form tambah / edit
-  const [editing, setEditing] = useState<LocalCategoryRow | null>(null);
+  const [editing, setEditing] = useState<V2Category | null>(null);
   const [showEditor, setShowEditor] = useState(false);
   const [name, setName] = useState("");
-  const [group, setGroup] = useState(PRESET_GROUPS[0]);
-  const [type, setType] = useState<CategoryType>("EXPENSE");
+  const [group, setGroup] = useState<string>(PRESET_GROUPS[0]!);
+  const [type, setType] = useState<V2CategoryType>("expense");
   const [saving, setSaving] = useState(false);
 
   const loadCategories = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await listLocalCategories(true);
+      const wsId = workspaceId || (await getActiveWorkspace()).id;
+      setResolvedWsId(wsId);
+      const list = await listV2Categories(wsId, true);
       setItems(list);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [workspaceId]);
 
   useEffect(() => {
     if (visible) {
@@ -74,15 +81,15 @@ export function CategoryManagerModal({
   const openAdd = () => {
     setEditing(null);
     setName("");
-    setGroup(PRESET_GROUPS[0]);
-    setType("EXPENSE");
+    setGroup(PRESET_GROUPS[0]!);
+    setType("expense");
     setShowEditor(true);
   };
 
-  const openEdit = (cat: LocalCategoryRow) => {
+  const openEdit = (cat: V2Category) => {
     setEditing(cat);
     setName(cat.name);
-    setGroup(cat.group);
+    setGroup(cat.group_name);
     setType(cat.type);
     setShowEditor(true);
   };
@@ -97,26 +104,15 @@ export function CategoryManagerModal({
 
     setSaving(true);
     try {
-      const isNew = !editing;
-      const categoryId =
-        editing?.category_id ??
-        `CAT-${cleanGroup.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 6)}-${Date.now().toString().slice(-4)}`;
-
-      const category: Category = {
-        category_id: categoryId,
-        group: cleanGroup,
+      await saveV2Category({
+        id: editing?.id,
+        workspaceId: resolvedWsId,
+        groupName: cleanGroup,
         name: cleanName,
         type,
         icon: editing?.icon ?? "tag",
-        is_active: editing ? editing.is_active : true,
-      };
-
-      await saveCategoryOffline({ category, isNew });
-      try {
-        await runFullSync();
-      } catch {
-        // Offline mode — biarkan PENDING_SYNC
-      }
+        isArchived: editing?.is_archived ?? false,
+      });
 
       setShowEditor(false);
       await loadCategories();
@@ -128,22 +124,25 @@ export function CategoryManagerModal({
     }
   };
 
-  const handleToggleActive = async (cat: LocalCategoryRow) => {
-    await saveCategoryOffline({
-      category: {
-        category_id: cat.category_id,
-        group: cat.group,
+  const handleToggleArchive = async (cat: V2Category) => {
+    if (!cat.is_archived) {
+      const res = await deleteOrArchiveV2Category(resolvedWsId, cat.id);
+      if (res.action === "archived") {
+        Alert.alert(
+          "Kategori Diarsipkan",
+          "Kategori yang sudah memiliki referensi transaksi atau bawaan sistem diarsipkan agar histori tetap aman."
+        );
+      }
+    } else {
+      await saveV2Category({
+        id: cat.id,
+        workspaceId: resolvedWsId,
+        groupName: cat.group_name,
         name: cat.name,
         type: cat.type,
         icon: cat.icon,
-        is_active: !cat.is_active,
-      },
-      isNew: false,
-    });
-    try {
-      await runFullSync();
-    } catch {
-      // Offline mode
+        isArchived: false,
+      });
     }
     await loadCategories();
     onChanged();
@@ -153,9 +152,11 @@ export function CategoryManagerModal({
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <ScrollView contentContainerStyle={styles.container}>
         <View style={styles.headerRow}>
-          <View>
+          <View style={{ flex: 1 }}>
             <Text style={styles.title}>Manajemen Kategori</Text>
-            <Text style={styles.sub}>Tambah, ubah, atau arsipkan pos anggaran keluarga</Text>
+            <Text style={styles.sub}>
+              Kategori yang sudah dipakai transaksi akan diarsipkan (tidak dihapus paksa)
+            </Text>
           </View>
           <TouchableOpacity style={styles.closeBtn} onPress={onClose}>
             <Text style={styles.closeBtnText}>Tutup</Text>
@@ -177,7 +178,7 @@ export function CategoryManagerModal({
               style={styles.input}
               value={name}
               onChangeText={setName}
-              placeholder="Contoh: Susu & Popok Anak"
+              placeholder="Contoh: Belanja Sayur & Lauk"
               placeholderTextColor={colors.muted}
             />
 
@@ -203,7 +204,7 @@ export function CategoryManagerModal({
               ))}
             </View>
 
-            <Text style={styles.label}>Jenis Arus Kas</Text>
+            <Text style={styles.label}>Jenis Kategori</Text>
             <View style={styles.typeRow}>
               {CATEGORY_TYPES.map((t) => (
                 <TouchableOpacity
@@ -245,14 +246,15 @@ export function CategoryManagerModal({
           <View style={styles.list}>
             {items.map((cat) => (
               <View
-                key={cat.category_id}
-                style={[styles.itemCard, !cat.is_active && styles.itemInactive]}
+                key={cat.id}
+                style={[styles.itemCard, cat.is_archived && styles.itemInactive]}
               >
                 <View style={styles.itemMain}>
                   <Text style={styles.itemName}>{cat.name}</Text>
                   <Text style={styles.itemMeta}>
-                    {cat.group} • {cat.type} •{" "}
-                    {cat.sync_status === "PENDING_SYNC" ? "Menunggu Sync" : "Tersinkron"}
+                    {cat.group_name} • {cat.type === "income" ? "Pemasukan" : "Pengeluaran"} • v
+                    {cat.revision}
+                    {cat.is_archived ? " • Diarsipkan" : ""}
                   </Text>
                 </View>
                 <View style={styles.itemActions}>
@@ -262,12 +264,12 @@ export function CategoryManagerModal({
                   <TouchableOpacity
                     style={[
                       styles.toggleBtn,
-                      cat.is_active ? styles.archiveBtn : styles.activateBtn,
+                      cat.is_archived ? styles.activateBtn : styles.archiveBtn,
                     ]}
-                    onPress={() => handleToggleActive(cat)}
+                    onPress={() => handleToggleArchive(cat)}
                   >
                     <Text style={styles.toggleBtnText}>
-                      {cat.is_active ? "Nonaktifkan" : "Aktifkan"}
+                      {cat.is_archived ? "Aktifkan" : "Arsipkan"}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -375,7 +377,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
   },
-  itemInactive: { opacity: 0.6 },
+  itemInactive: { opacity: 0.55 },
   itemMain: { flex: 1 },
   itemName: { fontSize: 13, fontWeight: "700", color: colors.text },
   itemMeta: { fontSize: 11, color: colors.muted, marginTop: 2 },

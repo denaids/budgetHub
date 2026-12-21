@@ -3,19 +3,36 @@ import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
 import React, { useCallback, useEffect, useState } from "react";
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
 import {
-  createLocalBackupSnapshot,
+  Alert,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from "react-native";
+import {
+  createLocalBackupV2Snapshot,
+  exportEncryptedBackupString,
   getOfflineStorageSummary,
-  restoreFromCloudSheets,
-  restoreLocalBackupSnapshot,
+  listCloudEncryptedBackups,
+  restoreEncryptedBackupFromCloud,
+  restoreFromLastRecoveryPoint,
+  restoreLocalBackupAnyFormat,
+  uploadEncryptedBackupToCloud,
   type OfflineStorageSummary,
 } from "../db/backupService";
+import type { DriveBackupFileItem } from "../services/googleDriveClient";
 
-export function BackupRestoreCard() {
+interface BackupRestoreCardProps {
+  onDataRestored?: () => void;
+}
+
+export function BackupRestoreCard({ onDataRestored }: BackupRestoreCardProps) {
   const [summary, setSummary] = useState<OfflineStorageSummary | null>(null);
-  const [backupJson, setBackupJson] = useState("");
+  const [passphrase, setPassphrase] = useState("");
   const [restoreMode, setRestoreMode] = useState<BackupRestoreMode>("MERGE");
+  const [cloudFiles, setCloudFiles] = useState<DriveBackupFileItem[]>([]);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -28,25 +45,30 @@ export function BackupRestoreCard() {
     loadSummary();
   }, [loadSummary]);
 
-  const handleExportFile = async () => {
+  const handleExportLocal = async (encrypted: boolean) => {
+    if (encrypted && passphrase.trim().length < 6) {
+      setFeedback("Masukkan kata sandi backup minimal 6 karakter untuk enkripsi.");
+      return;
+    }
     setBusy(true);
     setFeedback(null);
     try {
-      const snapshot = await createLocalBackupSnapshot();
-      const jsonText = JSON.stringify(snapshot, null, 2);
-      setBackupJson(jsonText);
+      const content = encrypted
+        ? await exportEncryptedBackupString(passphrase.trim())
+        : JSON.stringify(await createLocalBackupV2Snapshot(), null, 2);
 
-      const fileName = `budget-hub-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      const ext = encrypted ? "bhbak.json" : "json";
+      const fileName = `budgethub-backup-${new Date().toISOString().slice(0, 10)}.${ext}`;
       if (await Sharing.isAvailableAsync()) {
         const file = new File(Paths.cache, fileName);
-        file.write(jsonText);
+        file.write(content);
         await Sharing.shareAsync(file.uri, {
           mimeType: "application/json",
-          dialogTitle: "Simpan Backup Budget-Hub",
+          dialogTitle: "Simpan Backup Budget-Hub Family",
         });
-        setFeedback(`File backup ${fileName} berhasil diekspor.`);
+        setFeedback(`File ${fileName} berhasil diekspor.`);
       } else {
-        setFeedback("Backup JSON dibuat di kotak teks (fitur share file tidak tersedia di platform ini).");
+        setFeedback("Fitur berbagi file tidak tersedia di platform ini.");
       }
       await loadSummary();
     } catch (err) {
@@ -56,136 +78,266 @@ export function BackupRestoreCard() {
     }
   };
 
-  const handleImportFile = async () => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const picked = await DocumentPicker.getDocumentAsync({
-        type: ["application/json", "text/plain", "*/*"],
-        copyToCacheDirectory: true,
-      });
-      if (picked.canceled || !picked.assets[0]?.uri) {
-        setBusy(false);
-        return;
-      }
-
-      const content = await new File(picked.assets[0].uri).text();
-      const restored = await restoreLocalBackupSnapshot(content, restoreMode);
-      await loadSummary();
-      setFeedback(
-        `Restore file (${restoreMode}) berhasil: ${restored.categories} kategori, ${restored.budget_plans} rencana, ${restored.transactions} transaksi.`
-      );
-    } catch (err) {
-      setFeedback(`Gagal impor file backup: ${err instanceof Error ? err.message : "Format tidak valid"}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRestoreLocal = async () => {
-    if (!backupJson.trim()) {
-      setFeedback("Tempel JSON hasil backup atau gunakan tombol Impor File .json.");
+  const handleUploadEncryptedDrive = async () => {
+    if (passphrase.trim().length < 6) {
+      setFeedback("Kata sandi backup minimal 6 karakter wajib diisi sebelum upload ke Google Drive.");
       return;
     }
     setBusy(true);
     setFeedback(null);
     try {
-      const restored = await restoreLocalBackupSnapshot(backupJson, restoreMode);
+      const uploaded = await uploadEncryptedBackupToCloud(passphrase.trim());
       await loadSummary();
-      setFeedback(
-        `Restore (${restoreMode}) berhasil: ${restored.categories} kategori, ${restored.budget_plans} rencana, ${restored.transactions} transaksi.`
-      );
+      setFeedback(`Backup terenkripsi berhasil diunggah ke Google Drive (${uploaded.name}).`);
     } catch (err) {
-      setFeedback(`Gagal restore JSON: ${err instanceof Error ? err.message : "Format tidak valid"}`);
+      setFeedback(`Gagal upload ke Drive: ${err instanceof Error ? err.message : "Error"}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRestoreCloud = async () => {
+  const handleLoadDriveBackups = async () => {
     setBusy(true);
     setFeedback(null);
     try {
-      const restored = await restoreFromCloudSheets(restoreMode);
-      await loadSummary();
-      setFeedback(
-        `Restore dari Google Sheets (${restoreMode}) berhasil: ${restored.transactions} transaksi & ${restored.budget_plans} rencana dipulihkan.`
-      );
+      const files = await listCloudEncryptedBackups();
+      setCloudFiles(files);
+      if (files.length === 0) {
+        setFeedback("Belum ada file backup terenkripsi (.bhbak.json) di folder Drive.");
+      }
     } catch (err) {
-      setFeedback(
-        `Gagal menarik backup cloud (pastikan online & API berjalan): ${err instanceof Error ? err.message : "Error"}`
-      );
+      setFeedback(`Gagal memuat daftar Drive: ${err instanceof Error ? err.message : "Error"}`);
     } finally {
       setBusy(false);
     }
+  };
+
+  const confirmAndRunRestore = (label: string, runner: () => Promise<void>) => {
+    const warning =
+      restoreMode === "REPLACE"
+        ? "Mode REPLACE akan mengganti data saat ini (aplikasi otomatis membuat Recovery Point lokal sebelum menimpa)."
+        : "Mode MERGE akan menggabungkan data backup tanpa menimpa antrean lokal.";
+    Alert.alert(`Konfirmasi Restore (${restoreMode})`, `${label}\n\n${warning}`, [
+      { text: "Batal", style: "cancel" },
+      {
+        text: "Pulihkan",
+        style: restoreMode === "REPLACE" ? "destructive" : "default",
+        onPress: () => {
+          void runner();
+        },
+      },
+    ]);
+  };
+
+  const handleImportFile = async () => {
+    const picked = await DocumentPicker.getDocumentAsync({
+      type: ["application/json", "text/plain", "*/*"],
+      copyToCacheDirectory: true,
+    });
+    if (picked.canceled || !picked.assets[0]?.uri) return;
+    const uri = picked.assets[0].uri;
+    const name = picked.assets[0].name;
+
+    confirmAndRunRestore(`Pulihkan dari file ${name}?`, async () => {
+      setBusy(true);
+      setFeedback(null);
+      try {
+        const content = await new File(uri).text();
+        const res = await restoreLocalBackupAnyFormat(
+          content,
+          restoreMode,
+          passphrase.trim() || undefined
+        );
+        await loadSummary();
+        onDataRestored?.();
+        setFeedback(
+          `Restore berhasil: ${res.accounts} akun, ${res.categories} kategori, ${res.transactions} transaksi.`
+        );
+      } catch (err) {
+        setFeedback(`Gagal restore file: ${err instanceof Error ? err.message : "Format tidak valid"}`);
+      } finally {
+        setBusy(false);
+      }
+    });
+  };
+
+  const handleRestoreDriveItem = (item: DriveBackupFileItem) => {
+    if (passphrase.trim().length < 6) {
+      setFeedback("Masukkan kata sandi backup untuk mendekripsi file dari Google Drive.");
+      return;
+    }
+    confirmAndRunRestore(`Pulihkan dari Drive: ${item.name}?`, async () => {
+      setBusy(true);
+      setFeedback(null);
+      try {
+        const res = await restoreEncryptedBackupFromCloud({
+          fileId: item.id,
+          passphrase: passphrase.trim(),
+          mode: restoreMode,
+        });
+        await loadSummary();
+        onDataRestored?.();
+        setFeedback(
+          `Restore Drive berhasil: ${res.accounts} akun, ${res.categories} kategori, ${res.transactions} transaksi.`
+        );
+      } catch (err) {
+        setFeedback(`Gagal restore Drive: ${err instanceof Error ? err.message : "Error"}`);
+      } finally {
+        setBusy(false);
+      }
+    });
+  };
+
+  const handleRollbackRecoveryPoint = () => {
+    Alert.alert(
+      "Pulihkan Recovery Point",
+      "Kembalikan database ke kondisi tepat sebelum restore REPLACE terakhir?",
+      [
+        { text: "Batal", style: "cancel" },
+        {
+          text: "Pulihkan",
+          onPress: async () => {
+            setBusy(true);
+            setFeedback(null);
+            try {
+              const res = await restoreFromLastRecoveryPoint();
+              await loadSummary();
+              onDataRestored?.();
+              setFeedback(
+                `Recovery Point berhasil dipulihkan (${res.transactions} transaksi, ${res.accounts} akun).`
+              );
+            } catch (err) {
+              setFeedback(err instanceof Error ? err.message : "Gagal memulihkan recovery point.");
+            } finally {
+              setBusy(false);
+            }
+          },
+        },
+      ]
+    );
   };
 
   return (
     <View style={styles.card}>
-      <Text style={styles.cardTitle}>Offline Storage, Backup & Restore</Text>
+      <Text style={styles.cardTitle}>Backup Terenkripsi & Pemulihan Data</Text>
       <Text style={styles.cardHint}>
-        Semua data tersimpan di penyimpanan local agar tetap bisa digunakan tanpa internet. Ekspor
-        file
-        backup .json secara berkala atau pulihkan dari Google Sheets saat ganti HP.
+        Backup ke Google Drive wajib terenkripsi. Setiap restore REPLACE otomatis menyimpan Recovery Point lokal.
       </Text>
 
       {summary && (
-        <View style={styles.statsGrid}>
-          <View style={styles.statBox}>
-            <Text style={styles.statNum}>{summary.categories}</Text>
-            <Text style={styles.statLabel}>Kategori</Text>
-          </View>
-          <View style={styles.statBox}>
-            <Text style={styles.statNum}>{summary.budget_plans}</Text>
-            <Text style={styles.statLabel}>Rencana</Text>
-          </View>
-          <View style={styles.statBox}>
-            <Text style={styles.statNum}>{summary.transactions}</Text>
-            <Text style={styles.statLabel}>Transaksi</Text>
-          </View>
+        <View style={styles.summaryBox}>
+          <Text style={styles.summaryText}>
+            SQLite Lokal: {summary.workspaces} workspace • {summary.accounts} akun •{" "}
+            {summary.categories} kategori • {summary.transactions} transaksi
+          </Text>
+          {summary.last_backup_at && (
+            <Text style={styles.metaText}>
+              Backup terakhir: {new Date(summary.last_backup_at).toLocaleString("id-ID")}
+            </Text>
+          )}
         </View>
       )}
 
-      <View style={styles.modeRow}>
-        <Text style={styles.modeLabel}>Mode Restore:</Text>
-        {(["MERGE", "REPLACE"] as BackupRestoreMode[]).map((mode) => (
+      <Text style={styles.label}>Kata Sandi Enkripsi Backup (min. 6 karakter)</Text>
+      <TextInput
+        style={styles.input}
+        secureTextEntry
+        value={passphrase}
+        onChangeText={setPassphrase}
+        placeholder="Kata sandi untuk enkripsi / dekripsi backup"
+        placeholderTextColor="#94A3B8"
+      />
+
+      <View style={styles.row}>
+        <TouchableOpacity
+          style={[styles.primaryBtn, busy && styles.disabled]}
+          onPress={() => handleExportLocal(true)}
+          disabled={busy}
+        >
+          <Text style={styles.btnText}>Ekspor Terenkripsi</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.secondaryBtn, busy && styles.disabled]}
+          onPress={() => handleExportLocal(false)}
+          disabled={busy}
+        >
+          <Text style={styles.secondaryBtnText}>Ekspor JSON Lokal</Text>
+        </TouchableOpacity>
+      </View>
+
+      <TouchableOpacity
+        style={[styles.driveBtn, busy && styles.disabled]}
+        onPress={handleUploadEncryptedDrive}
+        disabled={busy}
+      >
+        <Text style={styles.btnText}>Upload Backup Terenkripsi ke Google Drive</Text>
+      </TouchableOpacity>
+
+      <Text style={styles.label}>Mode Pemulihan (Restore)</Text>
+      <View style={styles.row}>
+        {(["MERGE", "REPLACE"] as BackupRestoreMode[]).map((m) => (
           <TouchableOpacity
-            key={mode}
-            style={[styles.modeChip, restoreMode === mode && styles.modeChipActive]}
-            onPress={() => setRestoreMode(mode)}
+            key={m}
+            style={[styles.modeChip, restoreMode === m && styles.modeChipActive]}
+            onPress={() => setRestoreMode(m)}
           >
-            <Text style={[styles.modeChipText, restoreMode === mode && styles.modeChipTextActive]}>
-              {mode === "MERGE" ? "Gabung (Aman)" : "Timpa Semua"}
+            <Text style={[styles.modeChipText, restoreMode === m && styles.modeChipTextActive]}>
+              {m === "MERGE" ? "MERGE (Gabung Aman)" : "REPLACE (Ganti + Recovery Point)"}
             </Text>
           </TouchableOpacity>
         ))}
       </View>
 
-      <View style={styles.actionRow}>
-        <TouchableOpacity style={styles.primaryBtn} onPress={handleExportFile} disabled={busy}>
-          <Text style={styles.primaryBtnText}>Ekspor File .json</Text>
+      <View style={styles.row}>
+        <TouchableOpacity
+          style={[styles.secondaryBtn, busy && styles.disabled]}
+          onPress={handleImportFile}
+          disabled={busy}
+        >
+          <Text style={styles.secondaryBtnText}>Impor File Backup</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.secondaryBtn} onPress={handleImportFile} disabled={busy}>
-          <Text style={styles.secondaryBtnText}>Impor File .json</Text>
+        <TouchableOpacity
+          style={[styles.secondaryBtn, busy && styles.disabled]}
+          onPress={handleLoadDriveBackups}
+          disabled={busy}
+        >
+          <Text style={styles.secondaryBtnText}>Daftar Backup Drive</Text>
         </TouchableOpacity>
       </View>
 
-      <TouchableOpacity style={styles.cloudBtn} onPress={handleRestoreCloud} disabled={busy}>
-        <Text style={styles.cloudBtnText}>Pulihkan dari Google Sheets (Ganti HP)</Text>
-      </TouchableOpacity>
+      {cloudFiles.length > 0 && (
+        <View style={styles.cloudList}>
+          {cloudFiles.map((f) => (
+            <View key={f.id} style={styles.cloudRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.cloudName} numberOfLines={1}>
+                  {f.name}
+                </Text>
+                <Text style={styles.metaText}>
+                  {f.createdTime ? new Date(f.createdTime).toLocaleString("id-ID") : ""}
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={styles.restoreSmallBtn}
+                onPress={() => handleRestoreDriveItem(f)}
+                disabled={busy}
+              >
+                <Text style={styles.btnText}>Pulihkan</Text>
+              </TouchableOpacity>
+            </View>
+          ))}
+        </View>
+      )}
 
-      <TextInput
-        style={styles.jsonBox}
-        multiline
-        value={backupJson}
-        onChangeText={setBackupJson}
-        placeholder="Atau tempel JSON backup di sini..."
-        placeholderTextColor="#94A3B8"
-      />
-
-      {backupJson.trim().length > 0 && (
-        <TouchableOpacity style={styles.textRestoreBtn} onPress={handleRestoreLocal} disabled={busy}>
-          <Text style={styles.textRestoreBtnText}>Restore dari Teks JSON di Atas</Text>
+      {summary?.last_recovery_point_uri && (
+        <TouchableOpacity
+          style={styles.recoveryBtn}
+          onPress={handleRollbackRecoveryPoint}
+          disabled={busy}
+        >
+          <Text style={styles.recoveryBtnText}>
+            Batalkan Restore Terakhir (Pulihkan Recovery Point)
+          </Text>
         </TouchableOpacity>
       )}
 
@@ -201,35 +353,32 @@ const styles = StyleSheet.create({
     padding: 16,
     borderWidth: 1,
     borderColor: "#E2E8F0",
+    gap: 10,
   },
-  cardTitle: { fontSize: 16, fontWeight: "700", color: "#0F172A", marginBottom: 4 },
-  cardHint: { fontSize: 13, color: "#475569", lineHeight: 19, marginBottom: 12 },
-  statsGrid: { flexDirection: "row", gap: 8, marginBottom: 12 },
-  statBox: {
-    flex: 1,
+  cardTitle: { fontSize: 16, fontWeight: "700", color: "#0F172A" },
+  cardHint: { fontSize: 12, color: "#475569", lineHeight: 18 },
+  summaryBox: {
     backgroundColor: "#F8FAFC",
-    borderRadius: 10,
     padding: 10,
-    alignItems: "center",
+    borderRadius: 10,
     borderWidth: 1,
     borderColor: "#E2E8F0",
+    gap: 2,
   },
-  statNum: { fontSize: 18, fontWeight: "700", color: "#0F172A" },
-  statLabel: { fontSize: 11, color: "#64748B", marginTop: 2 },
-  modeRow: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 10 },
-  modeLabel: { fontSize: 12, fontWeight: "600", color: "#334155" },
-  modeChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
+  summaryText: { fontSize: 12, fontWeight: "600", color: "#0F172A" },
+  metaText: { fontSize: 11, color: "#64748B" },
+  label: { fontSize: 12, fontWeight: "600", color: "#334155", marginTop: 2 },
+  input: {
     borderWidth: 1,
     borderColor: "#CBD5E1",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    fontSize: 13,
+    color: "#0F172A",
     backgroundColor: "#F8FAFC",
   },
-  modeChipActive: { borderColor: "#0B4F9C", backgroundColor: "#EFF6FF" },
-  modeChipText: { fontSize: 11, fontWeight: "600", color: "#475569" },
-  modeChipTextActive: { color: "#0B4F9C" },
-  actionRow: { flexDirection: "row", gap: 8, marginBottom: 8 },
+  row: { flexDirection: "row", gap: 8 },
   primaryBtn: {
     flex: 1,
     backgroundColor: "#0B4F9C",
@@ -237,44 +386,63 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     alignItems: "center",
   },
-  primaryBtnText: { color: "#FFFFFF", fontSize: 13, fontWeight: "600" },
+  driveBtn: {
+    backgroundColor: "#15803D",
+    paddingVertical: 11,
+    borderRadius: 8,
+    alignItems: "center",
+  },
   secondaryBtn: {
     flex: 1,
-    backgroundColor: "#0F766E",
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
     paddingVertical: 10,
     borderRadius: 8,
     alignItems: "center",
   },
-  secondaryBtnText: { color: "#FFFFFF", fontSize: 13, fontWeight: "600" },
-  cloudBtn: {
-    backgroundColor: "#F1F5F9",
-    borderWidth: 1,
-    borderColor: "#CBD5E1",
-    paddingVertical: 10,
+  btnText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
+  secondaryBtnText: { color: "#0B4F9C", fontSize: 12, fontWeight: "700" },
+  modeChip: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 8,
     borderRadius: 8,
-    alignItems: "center",
-    marginBottom: 10,
-  },
-  cloudBtnText: { color: "#1E293B", fontSize: 12, fontWeight: "600" },
-  jsonBox: {
-    minHeight: 80,
-    maxHeight: 150,
     borderWidth: 1,
     borderColor: "#CBD5E1",
-    borderRadius: 10,
-    padding: 10,
-    fontSize: 11,
-    color: "#0F172A",
+    alignItems: "center",
     backgroundColor: "#F8FAFC",
-    textAlignVertical: "top",
   },
-  textRestoreBtn: {
-    marginTop: 8,
-    backgroundColor: "#334155",
+  modeChipActive: { borderColor: "#0B4F9C", backgroundColor: "#EFF6FF" },
+  modeChipText: { fontSize: 11, fontWeight: "600", color: "#475569", textAlign: "center" },
+  modeChipTextActive: { color: "#0B4F9C", fontWeight: "700" },
+  cloudList: { gap: 6 },
+  cloudRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#F8FAFC",
+    padding: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  cloudName: { fontSize: 12, fontWeight: "600", color: "#0F172A" },
+  restoreSmallBtn: {
+    backgroundColor: "#0B4F9C",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+  },
+  recoveryBtn: {
+    backgroundColor: "#FEF3C7",
+    borderWidth: 1,
+    borderColor: "#F59E0B",
     paddingVertical: 9,
     borderRadius: 8,
     alignItems: "center",
   },
-  textRestoreBtnText: { color: "#FFFFFF", fontSize: 12, fontWeight: "600" },
-  feedback: { fontSize: 12, color: "#1E40AF", marginTop: 8, lineHeight: 18 },
+  recoveryBtnText: { color: "#B45309", fontSize: 12, fontWeight: "700" },
+  disabled: { opacity: 0.6 },
+  feedback: { fontSize: 12, color: "#0B4F9C", lineHeight: 17 },
 });

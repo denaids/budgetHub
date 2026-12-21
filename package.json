@@ -13,7 +13,8 @@
     "setup:sheets": "npm --workspace=@budget-hub/api run setup:sheets",
     "build:shared": "npm --workspace=@budget-hub/shared run build",
     "build:api": "npm --workspace=@budget-hub/api run build",
-    "typecheck": "npm --workspace=@budget-hub/shared run typecheck && npm --workspace=@budget-hub/api run typecheck"
+    "typecheck": "npm --workspace=@budget-hub/shared run typecheck && npm --workspace=@budget-hub/api run typecheck && npm --workspace=@budget-hub/mobile run typecheck",
+    "test": "npm --workspace=@budget-hub/shared run test && npm --workspace=@budget-hub/mobile run test"
   },
   "engines": {
     "node": ">=20.0.0"

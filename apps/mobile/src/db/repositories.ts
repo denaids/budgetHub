@@ -1,0 +1,1343 @@
+import {
+  AccountSchema,
+  BudgetLineSchema,
+  MonthlyBudgetSchema,
+  SavingsGoalSchema,
+  V2CategorySchema,
+  V2TransactionSchema,
+  WorkspaceMemberSchema,
+  WorkspaceSchema,
+  calculateAccountBalances,
+  calculateCategoryBudgetProgress,
+  calculatePeriodCashflow,
+  generateUuid,
+  shouldEnqueueForWorkspace,
+  toIntegerRupiah,
+  type Account,
+  type AccountBalanceSummary,
+  type AccountType,
+  type BudgetLine,
+  type CategoryBudgetProgressItem,
+  type MonthlyBudget,
+  type PeriodCashflowSummary,
+  type ReceiptRecord,
+  type SavingsGoal,
+  type SyncConflictRecord,
+  type SyncEntityType,
+  type SyncEventOperation,
+  type TransactionItem,
+  type V2Category,
+  type V2CategoryType,
+  type V2Transaction,
+  type V2TransactionSource,
+  type V2TransactionStatus,
+  type V2TransactionType,
+  type Workspace,
+  type WorkspaceMember,
+  type WorkspaceRole,
+} from "@budget-hub/shared";
+import {
+  getActiveWorkspaceId,
+  getDatabase,
+  getOrCreateDeviceId,
+  setActiveWorkspaceId,
+} from "./database";
+import {
+  DEFAULT_LOCAL_USER_ID,
+  FAMILY_WORKSPACE_ID,
+  PERSONAL_WORKSPACE_ID,
+} from "./migrations";
+
+// ---------------------------------------------------------------------------
+// Internal Sync Queue Helper (Strictly enforces Personal vs Family isolation)
+// ---------------------------------------------------------------------------
+
+async function enqueueFamilySyncEventInTx(params: {
+  workspaceId: string;
+  workspaceType: Workspace["type"];
+  entityType: SyncEntityType;
+  entityId: string;
+  operation: SyncEventOperation;
+  revision: number;
+  baseRevision: number;
+  payload: unknown;
+  now: string;
+}): Promise<void> {
+  if (!shouldEnqueueForWorkspace(params.workspaceType)) {
+    return; // Personal workspace NEVER enters sync_queue_v2
+  }
+  const db = await getDatabase();
+  await db.runAsync(
+    `INSERT INTO sync_queue_v2 (
+      id, workspace_id, entity_type, entity_id, operation,
+      revision, base_revision, payload_json, created_at,
+      attempt_count, next_attempt_at, status, last_error_code
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'pending', NULL)`,
+    [
+      generateUuid(),
+      params.workspaceId,
+      params.entityType,
+      params.entityId,
+      params.operation,
+      params.revision,
+      params.baseRevision,
+      JSON.stringify(params.payload),
+      params.now,
+    ]
+  );
+}
+
+async function appendAuditLogInTx(params: {
+  workspaceId: string;
+  actorUserId: string;
+  deviceId: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  now: string;
+}): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(
+    `INSERT INTO audit_logs (
+      id, workspace_id, actor_user_id, device_id, action, entity_type, entity_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      generateUuid(),
+      params.workspaceId,
+      params.actorUserId,
+      params.deviceId,
+      params.action,
+      params.entityType,
+      params.entityId,
+      params.now,
+    ]
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 1. Users & Workspaces
+// ---------------------------------------------------------------------------
+
+export async function upsertSignedInGoogleUser(params: {
+  googleSubject: string;
+  email: string;
+  displayName: string;
+  photoUrl?: string | null;
+}): Promise<string> {
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  const existing = await db.getFirstAsync<{ id: string }>(
+    "SELECT id FROM users WHERE google_subject = ? OR id = ? ORDER BY google_subject IS NULL ASC LIMIT 1",
+    [params.googleSubject, DEFAULT_LOCAL_USER_ID]
+  );
+  const userId = existing?.id ?? generateUuid();
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO users (
+        id, google_subject, email, display_name, photo_url, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM users WHERE id = ?), ?), ?)`,
+      [
+        userId,
+        params.googleSubject,
+        params.email,
+        params.displayName || params.email || "Pengguna",
+        params.photoUrl ?? null,
+        userId,
+        now,
+        now,
+      ]
+    );
+
+    await db.runAsync(
+      `UPDATE workspace_members
+       SET display_name = ?, email = ?, updated_at = ?
+       WHERE user_id = ?`,
+      [params.displayName || params.email || "Saya", params.email, now, userId]
+    );
+  });
+
+  return userId;
+}
+
+export async function getCurrentUser(): Promise<{
+  id: string;
+  google_subject: string | null;
+  email: string | null;
+  display_name: string | null;
+}> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{
+    id: string;
+    google_subject: string | null;
+    email: string | null;
+    display_name: string | null;
+  }>("SELECT id, google_subject, email, display_name FROM users ORDER BY google_subject IS NULL ASC LIMIT 1");
+
+  return (
+    row ?? {
+      id: DEFAULT_LOCAL_USER_ID,
+      google_subject: null,
+      email: null,
+      display_name: "Pemilik Perangkat",
+    }
+  );
+}
+
+export async function listWorkspaces(): Promise<Workspace[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<Workspace>(
+    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
+     FROM workspaces
+     WHERE deleted_at IS NULL
+     ORDER BY CASE WHEN type = 'personal' THEN 0 ELSE 1 END, created_at ASC`
+  );
+  return rows.map((r) => WorkspaceSchema.parse(r));
+}
+
+export async function getWorkspaceById(workspaceId: string): Promise<Workspace> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<Workspace>(
+    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
+     FROM workspaces WHERE id = ? AND deleted_at IS NULL`,
+    [workspaceId]
+  );
+  if (row) return WorkspaceSchema.parse(row);
+
+  const fallback = await db.getFirstAsync<Workspace>(
+    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
+     FROM workspaces WHERE deleted_at IS NULL LIMIT 1`
+  );
+  if (!fallback) {
+    throw new Error("Workspace tidak ditemukan.");
+  }
+  return WorkspaceSchema.parse(fallback);
+}
+
+export async function getActiveWorkspace(): Promise<Workspace> {
+  const activeId = await getActiveWorkspaceId();
+  const ws = await getWorkspaceById(activeId);
+  if (ws.id !== activeId) {
+    await setActiveWorkspaceId(ws.id);
+  }
+  return ws;
+}
+
+export async function switchActiveWorkspace(workspaceId: string): Promise<Workspace> {
+  const ws = await getWorkspaceById(workspaceId);
+  await setActiveWorkspaceId(ws.id);
+  return ws;
+}
+
+export async function updateWorkspaceName(workspaceId: string, name: string): Promise<void> {
+  const clean = name.trim();
+  if (!clean) throw new Error("Nama workspace tidak boleh kosong.");
+  const db = await getDatabase();
+  await db.runAsync("UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ?", [
+    clean,
+    new Date().toISOString(),
+    workspaceId,
+  ]);
+}
+
+export async function listWorkspaceMembers(workspaceId: string): Promise<WorkspaceMember[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<WorkspaceMember>(
+    `SELECT id, workspace_id, user_id, display_name, email, role, status, joined_at, created_at, updated_at
+     FROM workspace_members
+     WHERE workspace_id = ? AND status != 'removed'
+     ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END, display_name ASC`,
+    [workspaceId]
+  );
+  return rows.map((r) => WorkspaceMemberSchema.parse(r));
+}
+
+export async function addOrUpdateFamilyMember(params: {
+  workspaceId?: string;
+  displayName: string;
+  email: string;
+  role: WorkspaceRole;
+}): Promise<WorkspaceMember> {
+  const wsId = params.workspaceId ?? FAMILY_WORKSPACE_ID;
+  const cleanName = params.displayName.trim();
+  const cleanEmail = params.email.trim().toLowerCase();
+  if (!cleanName) throw new Error("Nama anggota keluarga wajib diisi.");
+
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  const userId = cleanEmail ? `usr-${cleanEmail}` : `usr-${generateUuid().slice(0, 8)}`;
+
+  const existing = await db.getFirstAsync<{ id: string; created_at: string }>(
+    "SELECT id, created_at FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+    [wsId, userId]
+  );
+
+  const member: WorkspaceMember = WorkspaceMemberSchema.parse({
+    id: existing?.id ?? generateUuid(),
+    workspace_id: wsId,
+    user_id: userId,
+    display_name: cleanName,
+    email: cleanEmail,
+    role: params.role,
+    status: "active",
+    joined_at: now,
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+  });
+
+  await db.runAsync(
+    `INSERT OR REPLACE INTO workspace_members (
+      id, workspace_id, user_id, display_name, email, role, status, joined_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      member.id,
+      member.workspace_id,
+      member.user_id,
+      member.display_name,
+      member.email,
+      member.role,
+      member.status,
+      member.joined_at,
+      member.created_at,
+      member.updated_at,
+    ]
+  );
+
+  return member;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Accounts
+// ---------------------------------------------------------------------------
+
+interface RawAccountRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  type: AccountType;
+  opening_balance: number;
+  is_archived: number;
+  created_at: string;
+  updated_at: string;
+  revision: number;
+  origin_device_id: string;
+  deleted_at: string | null;
+}
+
+function mapRawAccount(row: RawAccountRow): Account {
+  return AccountSchema.parse({
+    ...row,
+    opening_balance: toIntegerRupiah(row.opening_balance),
+    is_archived: row.is_archived === 1,
+  });
+}
+
+export async function listAccounts(
+  workspaceId: string,
+  includeArchived = false
+): Promise<Account[]> {
+  const db = await getDatabase();
+  const archiveFilter = includeArchived ? "" : "AND is_archived = 0";
+  const rows = await db.getAllAsync<RawAccountRow>(
+    `SELECT * FROM accounts
+     WHERE workspace_id = ? AND deleted_at IS NULL ${archiveFilter}
+     ORDER BY is_archived ASC, created_at ASC`,
+    [workspaceId]
+  );
+  return rows.map(mapRawAccount);
+}
+
+export async function saveAccount(params: {
+  id?: string;
+  workspaceId: string;
+  name: string;
+  type: AccountType;
+  openingBalance: number;
+  isArchived?: boolean;
+}): Promise<Account> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(params.workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const existing = params.id
+    ? await db.getFirstAsync<RawAccountRow>("SELECT * FROM accounts WHERE id = ?", [params.id])
+    : null;
+  const baseRevision = existing?.revision ?? 0;
+
+  const account = AccountSchema.parse({
+    id: existing?.id ?? params.id ?? generateUuid(),
+    workspace_id: ws.id,
+    name: params.name.trim(),
+    type: params.type,
+    opening_balance: toIntegerRupiah(params.openingBalance),
+    is_archived: params.isArchived ?? (existing ? existing.is_archived === 1 : false),
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+    revision: baseRevision + 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO accounts (
+        id, workspace_id, name, type, opening_balance, is_archived,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        account.id,
+        account.workspace_id,
+        account.name,
+        account.type,
+        account.opening_balance,
+        account.is_archived ? 1 : 0,
+        account.created_at,
+        account.updated_at,
+        account.revision,
+        account.origin_device_id,
+      ]
+    );
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "account",
+      entityId: account.id,
+      operation: "upsert",
+      revision: account.revision,
+      baseRevision,
+      payload: account,
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: existing ? "account.update" : "account.create",
+      entityType: "account",
+      entityId: account.id,
+      now,
+    });
+  });
+
+  return account;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Categories (with FR-CAT-03 Archive protection)
+// ---------------------------------------------------------------------------
+
+interface RawCategoryRow {
+  id: string;
+  workspace_id: string;
+  group_name: string;
+  name: string;
+  type: V2CategoryType;
+  parent_id: string | null;
+  icon: string;
+  color: string | null;
+  is_system: number;
+  is_archived: number;
+  created_at: string;
+  updated_at: string;
+  revision: number;
+  origin_device_id: string;
+  deleted_at: string | null;
+}
+
+function mapRawCategory(row: RawCategoryRow): V2Category {
+  return V2CategorySchema.parse({
+    ...row,
+    is_system: row.is_system === 1,
+    is_archived: row.is_archived === 1,
+  });
+}
+
+export async function listV2Categories(
+  workspaceId: string,
+  includeArchived = false
+): Promise<V2Category[]> {
+  const db = await getDatabase();
+  const archiveFilter = includeArchived ? "" : "AND is_archived = 0";
+  const rows = await db.getAllAsync<RawCategoryRow>(
+    `SELECT * FROM categories
+     WHERE workspace_id = ? AND deleted_at IS NULL ${archiveFilter}
+     ORDER BY is_archived ASC, type ASC, group_name ASC, name ASC`,
+    [workspaceId]
+  );
+  return rows.map(mapRawCategory);
+}
+
+export async function saveV2Category(params: {
+  id?: string;
+  workspaceId: string;
+  groupName: string;
+  name: string;
+  type: V2CategoryType;
+  icon?: string;
+  color?: string | null;
+  isArchived?: boolean;
+}): Promise<V2Category> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(params.workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const existing = params.id
+    ? await db.getFirstAsync<RawCategoryRow>("SELECT * FROM categories WHERE id = ?", [params.id])
+    : null;
+  const baseRevision = existing?.revision ?? 0;
+
+  const category = V2CategorySchema.parse({
+    id: existing?.id ?? params.id ?? generateUuid(),
+    workspace_id: ws.id,
+    group_name: params.groupName.trim() || "Lainnya",
+    name: params.name.trim(),
+    type: params.type,
+    parent_id: existing?.parent_id ?? null,
+    icon: params.icon?.trim() || existing?.icon || "tag",
+    color: params.color ?? existing?.color ?? null,
+    is_system: existing ? existing.is_system === 1 : false,
+    is_archived: params.isArchived ?? (existing ? existing.is_archived === 1 : false),
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+    revision: baseRevision + 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO categories (
+        id, workspace_id, group_name, name, type, parent_id, icon, color,
+        is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        category.id,
+        category.workspace_id,
+        category.group_name,
+        category.name,
+        category.type,
+        category.parent_id,
+        category.icon,
+        category.color,
+        category.is_system ? 1 : 0,
+        category.is_archived ? 1 : 0,
+        category.created_at,
+        category.updated_at,
+        category.revision,
+        category.origin_device_id,
+      ]
+    );
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "category",
+      entityId: category.id,
+      operation: "upsert",
+      revision: category.revision,
+      baseRevision,
+      payload: category,
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: existing ? "category.update" : "category.create",
+      entityType: "category",
+      entityId: category.id,
+      now,
+    });
+  });
+
+  return category;
+}
+
+/**
+ * FR-CAT-03: Prevent deleting categories referenced by transactions; archive instead.
+ */
+export async function deleteOrArchiveV2Category(
+  workspaceId: string,
+  categoryId: string
+): Promise<{ action: "archived" | "deleted" }> {
+  const db = await getDatabase();
+  const refRow = await db.getFirstAsync<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM transactions WHERE category_id = ? AND deleted_at IS NULL",
+    [categoryId]
+  );
+  const existing = await db.getFirstAsync<RawCategoryRow>(
+    "SELECT * FROM categories WHERE id = ? AND workspace_id = ?",
+    [categoryId, workspaceId]
+  );
+  if (!existing) throw new Error("Kategori tidak ditemukan.");
+
+  if ((refRow?.c ?? 0) > 0 || existing.is_system === 1) {
+    await saveV2Category({
+      id: existing.id,
+      workspaceId,
+      groupName: existing.group_name,
+      name: existing.name,
+      type: existing.type,
+      icon: existing.icon,
+      color: existing.color,
+      isArchived: true,
+    });
+    return { action: "archived" };
+  }
+
+  const ws = await getWorkspaceById(workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const now = new Date().toISOString();
+  const nextRev = existing.revision + 1;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE categories SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+      [now, nextRev, now, categoryId]
+    );
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "category",
+      entityId: categoryId,
+      operation: "delete",
+      revision: nextRev,
+      baseRevision: existing.revision,
+      payload: { id: categoryId, deleted_at: now, revision: nextRev },
+      now,
+    });
+  });
+
+  return { action: "deleted" };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Transactions (Income, Expense, Transfer, OCR Drafts, Tombstones)
+// ---------------------------------------------------------------------------
+
+export interface V2TransactionRich extends V2Transaction {
+  account_name: string;
+  destination_account_name: string | null;
+  category_name: string | null;
+  receipt: ReceiptRecord | null;
+  items: TransactionItem[];
+}
+
+export async function listV2Transactions(params: {
+  workspaceId: string;
+  startDate?: string | null;
+  endDate?: string | null;
+  accountId?: string | null;
+  categoryId?: string | null;
+  type?: V2TransactionType | null;
+  status?: V2TransactionStatus | "all";
+  searchQuery?: string | null;
+  limit?: number;
+}): Promise<V2TransactionRich[]> {
+  const db = await getDatabase();
+  const conditions = ["t.workspace_id = ?", "t.deleted_at IS NULL"];
+  const args: (string | number)[] = [params.workspaceId];
+
+  if (params.status && params.status !== "all") {
+    conditions.push("t.status = ?");
+    args.push(params.status);
+  }
+  if (params.startDate) {
+    conditions.push("t.transaction_date >= ?");
+    args.push(params.startDate);
+  }
+  if (params.endDate) {
+    conditions.push("t.transaction_date <= ?");
+    args.push(params.endDate);
+  }
+  if (params.accountId) {
+    conditions.push("(t.account_id = ? OR t.destination_account_id = ?)");
+    args.push(params.accountId, params.accountId);
+  }
+  if (params.categoryId) {
+    conditions.push("t.category_id = ?");
+    args.push(params.categoryId);
+  }
+  if (params.type) {
+    conditions.push("t.type = ?");
+    args.push(params.type);
+  }
+  if (params.searchQuery && params.searchQuery.trim()) {
+    const q = `%${params.searchQuery.trim()}%`;
+    conditions.push("(t.merchant LIKE ? OR t.note LIKE ?)");
+    args.push(q, q);
+  }
+
+  const limitSql = params.limit ? `LIMIT ${Math.max(1, Math.floor(params.limit))}` : "";
+
+  const [txRows, accounts, categories, receiptRows] = await Promise.all([
+    db.getAllAsync<V2Transaction>(
+      `SELECT t.* FROM transactions t
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY t.transaction_date DESC, t.updated_at DESC
+       ${limitSql}`,
+      args
+    ),
+    listAccounts(params.workspaceId, true),
+    listV2Categories(params.workspaceId, true),
+    db.getAllAsync<ReceiptRecord>(
+      "SELECT * FROM receipts WHERE workspace_id = ? AND transaction_id IS NOT NULL",
+      [params.workspaceId]
+    ),
+  ]);
+
+  const accMap = new Map(accounts.map((a) => [a.id, a.name]));
+  const catMap = new Map(categories.map((c) => [c.id, c.name]));
+  const rcpMap = new Map<string, ReceiptRecord>();
+  for (const r of receiptRows) {
+    if (r.transaction_id) rcpMap.set(r.transaction_id, r);
+  }
+
+  return txRows.map((row) => {
+    const parsed = V2TransactionSchema.parse({
+      ...row,
+      amount: toIntegerRupiah(row.amount),
+    });
+    return {
+      ...parsed,
+      account_name: parsed.account_id ? (accMap.get(parsed.account_id) ?? "Akun") : "-",
+      destination_account_name: parsed.destination_account_id
+        ? (accMap.get(parsed.destination_account_id) ?? "Akun Tujuan")
+        : null,
+      category_name: parsed.category_id ? (catMap.get(parsed.category_id) ?? "Kategori") : null,
+      receipt: rcpMap.get(parsed.id) ?? null,
+      items: [],
+    };
+  });
+}
+
+export async function getTransactionItems(transactionId: string): Promise<TransactionItem[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<TransactionItem>(
+    "SELECT * FROM transaction_items WHERE transaction_id = ? ORDER BY created_at ASC",
+    [transactionId]
+  );
+}
+
+export async function saveV2Transaction(params: {
+  id?: string;
+  workspaceId: string;
+  type: V2TransactionType;
+  accountId: string;
+  destinationAccountId?: string | null;
+  categoryId?: string | null;
+  amount: number;
+  transactionDate: string;
+  merchant?: string;
+  note?: string;
+  paymentMethod?: string;
+  payerUserId?: string | null;
+  beneficiaryUserId?: string | null;
+  source?: V2TransactionSource;
+  status?: V2TransactionStatus;
+  localReceiptUri?: string | null;
+  enableDriveUpload?: boolean;
+  items?: ReadonlyArray<{
+    name: string;
+    quantityMilli?: number | null;
+    unitPrice?: number | null;
+    lineTotal?: number | null;
+  }>;
+}): Promise<V2Transaction> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(params.workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const existing = params.id
+    ? await db.getFirstAsync<V2Transaction>("SELECT * FROM transactions WHERE id = ?", [params.id])
+    : null;
+  const baseRevision = existing?.revision ?? 0;
+
+  const tx = V2TransactionSchema.parse({
+    id: existing?.id ?? params.id ?? generateUuid(),
+    workspace_id: ws.id,
+    type: params.type,
+    account_id: params.accountId,
+    destination_account_id: params.type === "transfer" ? (params.destinationAccountId ?? null) : null,
+    category_id: params.type === "transfer" ? null : (params.categoryId ?? null),
+    amount: toIntegerRupiah(params.amount),
+    transaction_date: params.transactionDate,
+    merchant: (params.merchant ?? "").trim(),
+    note: (params.note ?? "").trim(),
+    payment_method: (params.paymentMethod ?? "CASH").trim().toUpperCase(),
+    payer_user_id: params.payerUserId ?? null,
+    beneficiary_user_id: params.beneficiaryUserId ?? null,
+    source: params.source ?? existing?.source ?? "manual",
+    status: params.status ?? "posted",
+    created_by_user_id: existing?.created_by_user_id ?? user.id,
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+    revision: baseRevision + 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO transactions (
+        id, workspace_id, type, account_id, destination_account_id, category_id,
+        amount, transaction_date, merchant, note, payment_method,
+        payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        tx.id,
+        tx.workspace_id,
+        tx.type,
+        tx.account_id,
+        tx.destination_account_id,
+        tx.category_id,
+        tx.amount,
+        tx.transaction_date,
+        tx.merchant,
+        tx.note,
+        tx.payment_method,
+        tx.payer_user_id,
+        tx.beneficiary_user_id,
+        tx.source,
+        tx.status,
+        tx.created_by_user_id,
+        tx.created_at,
+        tx.updated_at,
+        tx.revision,
+        tx.origin_device_id,
+      ]
+    );
+
+    if (params.items) {
+      await db.runAsync("DELETE FROM transaction_items WHERE transaction_id = ?", [tx.id]);
+      for (const item of params.items) {
+        if (!item.name.trim()) continue;
+        await db.runAsync(
+          `INSERT INTO transaction_items (
+            id, transaction_id, name, quantity_milli, unit_price, line_total, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            generateUuid(),
+            tx.id,
+            item.name.trim(),
+            item.quantityMilli ?? null,
+            item.unitPrice !== null && item.unitPrice !== undefined
+              ? toIntegerRupiah(item.unitPrice)
+              : null,
+            item.lineTotal !== null && item.lineTotal !== undefined
+              ? toIntegerRupiah(item.lineTotal)
+              : null,
+            now,
+            now,
+          ]
+        );
+      }
+    }
+
+    if (params.localReceiptUri) {
+      const existingRcp = await db.getFirstAsync<{ id: string; drive_file_id: string | null }>(
+        "SELECT id, drive_file_id FROM receipts WHERE transaction_id = ?",
+        [tx.id]
+      );
+      const uploadStatus = existingRcp?.drive_file_id
+        ? "uploaded"
+        : params.enableDriveUpload && ws.type === "family"
+          ? "pending_upload"
+          : "local_only";
+
+      await db.runAsync(
+        `INSERT OR REPLACE INTO receipts (
+          id, workspace_id, transaction_id, local_uri, drive_file_id, drive_file_url,
+          mime_type, file_size, checksum, upload_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?)`,
+        [
+          existingRcp?.id ?? generateUuid(),
+          ws.id,
+          tx.id,
+          params.localReceiptUri,
+          existingRcp?.drive_file_id ?? null,
+          params.localReceiptUri.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg",
+          uploadStatus,
+          now,
+          now,
+        ]
+      );
+    }
+
+    // Never sync unconfirmed OCR drafts; only posted records enter Family sync queue
+    if (tx.status === "posted") {
+      await enqueueFamilySyncEventInTx({
+        workspaceId: ws.id,
+        workspaceType: ws.type,
+        entityType: "transaction",
+        entityId: tx.id,
+        operation: "upsert",
+        revision: tx.revision,
+        baseRevision,
+        payload: tx,
+        now,
+      });
+    }
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: existing ? "transaction.update" : `transaction.create.${tx.status}`,
+      entityType: "transaction",
+      entityId: tx.id,
+      now,
+    });
+  });
+
+  return tx;
+}
+
+export async function softDeleteV2Transaction(
+  workspaceId: string,
+  txId: string
+): Promise<void> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const existing = await db.getFirstAsync<V2Transaction>(
+    "SELECT * FROM transactions WHERE id = ? AND workspace_id = ?",
+    [txId, workspaceId]
+  );
+  if (!existing || existing.deleted_at !== null) return;
+
+  const nextRevision = existing.revision + 1;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE transactions SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+      [now, nextRevision, now, txId]
+    );
+
+    if (existing.status === "posted") {
+      await enqueueFamilySyncEventInTx({
+        workspaceId: ws.id,
+        workspaceType: ws.type,
+        entityType: "transaction",
+        entityId: txId,
+        operation: "delete",
+        revision: nextRevision,
+        baseRevision: existing.revision,
+        payload: {
+          ...existing,
+          revision: nextRevision,
+          updated_at: now,
+          deleted_at: now,
+        },
+        now,
+      });
+    }
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: "transaction.soft_delete",
+      entityType: "transaction",
+      entityId: txId,
+      now,
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 5. Monthly Budgets, Savings Goals & Dashboard Aggregations
+// ---------------------------------------------------------------------------
+
+export function getMonthDateBounds(year: number, month: number): {
+  startDate: string;
+  endDate: string;
+} {
+  const mm = String(month).padStart(2, "0");
+  const lastDay = new Date(year, month, 0).getDate();
+  return {
+    startDate: `${year}-${mm}-01`,
+    endDate: `${year}-${mm}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
+export async function listMonthlyBudgetLines(
+  workspaceId: string,
+  year: number,
+  month: number
+): Promise<{ budget: MonthlyBudget | null; lines: BudgetLine[] }> {
+  const db = await getDatabase();
+  const { startDate } = getMonthDateBounds(year, month);
+  const budgetRow = await db.getFirstAsync<MonthlyBudget>(
+    `SELECT * FROM budgets
+     WHERE workspace_id = ? AND period_type = 'monthly' AND period_start = ? AND deleted_at IS NULL`,
+    [workspaceId, startDate]
+  );
+
+  if (!budgetRow) {
+    return { budget: null, lines: [] };
+  }
+
+  const lines = await db.getAllAsync<BudgetLine>(
+    "SELECT * FROM budget_lines WHERE budget_id = ?",
+    [budgetRow.id]
+  );
+
+  return {
+    budget: MonthlyBudgetSchema.parse(budgetRow),
+    lines: lines.map((l) =>
+      BudgetLineSchema.parse({ ...l, amount: toIntegerRupiah(l.amount) })
+    ),
+  };
+}
+
+export async function saveMonthlyBudget(params: {
+  workspaceId: string;
+  year: number;
+  month: number;
+  items: ReadonlyArray<{ categoryId: string; amount: number; notes?: string }>;
+}): Promise<MonthlyBudget> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(params.workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+  const mm = String(params.month).padStart(2, "0");
+  const { startDate, endDate } = getMonthDateBounds(params.year, params.month);
+
+  const existing = await db.getFirstAsync<MonthlyBudget>(
+    `SELECT * FROM budgets
+     WHERE workspace_id = ? AND period_type = 'monthly' AND period_start = ?`,
+    [ws.id, startDate]
+  );
+  const baseRevision = existing?.revision ?? 0;
+
+  const budget = MonthlyBudgetSchema.parse({
+    id: existing?.id ?? `${ws.id}-bud-${params.year}-${mm}`,
+    workspace_id: ws.id,
+    name: `Anggaran ${params.year}-${mm}`,
+    period_type: "monthly",
+    period_start: startDate,
+    period_end: endDate,
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+    revision: baseRevision + 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO budgets (
+        id, workspace_id, name, period_type, period_start, period_end,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, 'monthly', ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        budget.id,
+        budget.workspace_id,
+        budget.name,
+        budget.period_start,
+        budget.period_end,
+        budget.created_at,
+        budget.updated_at,
+        budget.revision,
+        budget.origin_device_id,
+      ]
+    );
+
+    const savedLines: BudgetLine[] = [];
+    for (const item of params.items) {
+      const line = BudgetLineSchema.parse({
+        id: `${budget.id}-${item.categoryId}`,
+        budget_id: budget.id,
+        category_id: item.categoryId,
+        amount: toIntegerRupiah(Math.max(0, item.amount)),
+        notes: item.notes ?? "",
+        created_at: now,
+        updated_at: now,
+      });
+      savedLines.push(line);
+
+      await db.runAsync(
+        `INSERT OR REPLACE INTO budget_lines (
+          id, budget_id, category_id, amount, notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          line.id,
+          line.budget_id,
+          line.category_id,
+          line.amount,
+          line.notes,
+          line.created_at,
+          line.updated_at,
+        ]
+      );
+    }
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "budget",
+      entityId: budget.id,
+      operation: "upsert",
+      revision: budget.revision,
+      baseRevision,
+      payload: { budget, lines: savedLines },
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: "budget.save_monthly",
+      entityType: "budget",
+      entityId: budget.id,
+      now,
+    });
+  });
+
+  return budget;
+}
+
+export async function listSavingsGoals(
+  workspaceId: string
+): Promise<Array<SavingsGoal & { contributed_amount: number }>> {
+  const db = await getDatabase();
+  const [goals, contribs] = await Promise.all([
+    db.getAllAsync<SavingsGoal>(
+      "SELECT * FROM savings_goals WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at DESC",
+      [workspaceId]
+    ),
+    db.getAllAsync<{ goal_id: string; total: number }>(
+      "SELECT goal_id, SUM(amount) AS total FROM goal_contributions GROUP BY goal_id"
+    ),
+  ]);
+  const contribMap = new Map(contribs.map((c) => [c.goal_id, toIntegerRupiah(c.total ?? 0)]));
+  return goals.map((g) => ({
+    ...SavingsGoalSchema.parse({ ...g, target_amount: toIntegerRupiah(g.target_amount) }),
+    contributed_amount: contribMap.get(g.id) ?? 0,
+  }));
+}
+
+export async function saveSavingsGoal(params: {
+  id?: string;
+  workspaceId: string;
+  name: string;
+  targetAmount: number;
+  targetDate?: string | null;
+  linkedAccountId?: string | null;
+}): Promise<SavingsGoal> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(params.workspaceId);
+  const now = new Date().toISOString();
+  const existing = params.id
+    ? await db.getFirstAsync<SavingsGoal>("SELECT * FROM savings_goals WHERE id = ?", [params.id])
+    : null;
+  const baseRevision = existing?.revision ?? 0;
+
+  const goal = SavingsGoalSchema.parse({
+    id: existing?.id ?? generateUuid(),
+    workspace_id: ws.id,
+    name: params.name.trim(),
+    target_amount: toIntegerRupiah(params.targetAmount),
+    target_date: params.targetDate ?? null,
+    linked_account_id: params.linkedAccountId ?? null,
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+    revision: baseRevision + 1,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO savings_goals (
+        id, workspace_id, name, target_amount, target_date, linked_account_id,
+        created_at, updated_at, revision, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        goal.id,
+        goal.workspace_id,
+        goal.name,
+        goal.target_amount,
+        goal.target_date,
+        goal.linked_account_id,
+        goal.created_at,
+        goal.updated_at,
+        goal.revision,
+      ]
+    );
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "savings_goal",
+      entityId: goal.id,
+      operation: "upsert",
+      revision: goal.revision,
+      baseRevision,
+      payload: goal,
+      now,
+    });
+  });
+
+  return goal;
+}
+
+export async function addGoalContribution(params: {
+  goalId: string;
+  amount: number;
+  contributionDate?: string;
+}): Promise<void> {
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  await db.runAsync(
+    `INSERT INTO goal_contributions (id, goal_id, transaction_id, amount, contribution_date, created_at)
+     VALUES (?, ?, NULL, ?, ?, ?)`,
+    [
+      generateUuid(),
+      params.goalId,
+      toIntegerRupiah(params.amount),
+      params.contributionDate ?? now.slice(0, 10),
+      now,
+    ]
+  );
+}
+
+export interface WorkspaceDashboardData {
+  workspace: Workspace;
+  total_balance: number;
+  account_balances: AccountBalanceSummary[];
+  cashflow: PeriodCashflowSummary;
+  budget_progress: {
+    total_budget: number;
+    total_used: number;
+    total_remaining: number;
+    overall_pct: number;
+    items: CategoryBudgetProgressItem[];
+  };
+  recent_transactions: V2TransactionRich[];
+  draft_count: number;
+  unresolved_conflicts_count: number;
+}
+
+export async function getWorkspaceDashboardData(params: {
+  workspaceId: string;
+  year: number;
+  month: number;
+}): Promise<WorkspaceDashboardData> {
+  const db = await getDatabase();
+  const ws = await getWorkspaceById(params.workspaceId);
+  const { startDate, endDate } = getMonthDateBounds(params.year, params.month);
+
+  const [accounts, categories, allTxs, budgetData, recentTxs, draftRow, conflictRow] =
+    await Promise.all([
+      listAccounts(ws.id, false),
+      listV2Categories(ws.id, false),
+      db.getAllAsync<V2Transaction>(
+        "SELECT * FROM transactions WHERE workspace_id = ? AND deleted_at IS NULL AND status = 'posted'",
+        [ws.id]
+      ),
+      listMonthlyBudgetLines(ws.id, params.year, params.month),
+      listV2Transactions({
+        workspaceId: ws.id,
+        status: "posted",
+        limit: 8,
+      }),
+      db.getFirstAsync<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM transactions WHERE workspace_id = ? AND deleted_at IS NULL AND status = 'draft'",
+        [ws.id]
+      ),
+      db.getFirstAsync<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM sync_conflicts WHERE workspace_id = ? AND resolved_at IS NULL",
+        [ws.id]
+      ),
+    ]);
+
+  const parsedTxs = allTxs.map((t) =>
+    V2TransactionSchema.parse({ ...t, amount: toIntegerRupiah(t.amount) })
+  );
+
+  const accountBalances = calculateAccountBalances(accounts, parsedTxs);
+  const totalBalance = accountBalances.reduce((sum, item) => sum + item.current_balance, 0);
+  const cashflow = calculatePeriodCashflow(parsedTxs, startDate, endDate);
+  const budgetProgress = calculateCategoryBudgetProgress({
+    categories,
+    budgetLines: budgetData.lines,
+    transactions: parsedTxs,
+    startDate,
+    endDate,
+  });
+
+  return {
+    workspace: ws,
+    total_balance: totalBalance,
+    account_balances: accountBalances,
+    cashflow,
+    budget_progress: budgetProgress,
+    recent_transactions: recentTxs,
+    draft_count: draftRow?.c ?? 0,
+    unresolved_conflicts_count: conflictRow?.c ?? 0,
+  };
+}
+
+export async function listUnresolvedConflicts(
+  workspaceId: string
+): Promise<SyncConflictRecord[]> {
+  const db = await getDatabase();
+  return db.getAllAsync<SyncConflictRecord>(
+    `SELECT * FROM sync_conflicts
+     WHERE workspace_id = ? AND resolved_at IS NULL
+     ORDER BY detected_at DESC`,
+    [workspaceId]
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Deprecated Revisi S2 Read-Only Archive
+// ---------------------------------------------------------------------------
+
+export interface ArchivedRevisionItem {
+  revision_id: string;
+  fiscal_year: number;
+  semester: string;
+  category_id: string;
+  old_amount: number;
+  new_amount: number;
+  delta: number;
+  reason: string;
+  approved_by: string;
+  approved_at: string;
+}
+
+export async function listArchivedSemesterRevisions(): Promise<ArchivedRevisionItem[]> {
+  const db = await getDatabase();
+  try {
+    return await db.getAllAsync<ArchivedRevisionItem>(
+      `SELECT revision_id, fiscal_year, semester, category_id,
+              CAST(ROUND(old_amount) AS INTEGER) AS old_amount,
+              CAST(ROUND(new_amount) AS INTEGER) AS new_amount,
+              CAST(ROUND(delta) AS INTEGER) AS delta,
+              reason, approved_by, approved_at
+       FROM local_budget_revisions
+       ORDER BY approved_at DESC`
+    );
+  } catch {
+    return [];
+  }
+}
+
+export { FAMILY_WORKSPACE_ID, PERSONAL_WORKSPACE_ID };

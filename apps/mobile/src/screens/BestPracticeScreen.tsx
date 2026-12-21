@@ -5,9 +5,6 @@ import {
 } from "@budget-hub/shared";
 import React, { useMemo, useState } from "react";
 import { StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
-import { BackupRestoreCard } from "../components/BackupRestoreCard";
-import { IntegrationSettingsCard } from "../components/IntegrationSettingsCard";
-import { PinLockCard } from "../components/PinLockCard";
 
 function formatRupiah(amount: number): string {
   return `Rp ${Math.round(amount).toLocaleString("id-ID")}`;
@@ -15,7 +12,9 @@ function formatRupiah(amount: number): string {
 
 export function BestPracticeScreen() {
   const [incomeInput, setIncomeInput] = useState("15000000");
-  const [selectedTemplateId, setSelectedTemplateId] = useState(FAMILY_BUDGET_TEMPLATES[0].id);
+  const [selectedTemplateId, setSelectedTemplateId] = useState(
+    FAMILY_BUDGET_TEMPLATES[0]!.id
+  );
 
   const monthlyIncome = useMemo(() => {
     const cleaned = incomeInput.replace(/[^\d]/g, "");
@@ -25,7 +24,7 @@ export function BestPracticeScreen() {
   const activeTemplate = useMemo(
     () =>
       FAMILY_BUDGET_TEMPLATES.find((t) => t.id === selectedTemplateId) ??
-      FAMILY_BUDGET_TEMPLATES[0],
+      FAMILY_BUDGET_TEMPLATES[0]!,
     [selectedTemplateId]
   );
 
@@ -38,18 +37,17 @@ export function BestPracticeScreen() {
     <View style={styles.container}>
       {/* Kalkulator Alokasi Best Practice */}
       <View style={styles.card}>
-        <Text style={styles.cardTitle}>Kalkulator Alokasi Budget Keluarga</Text>
+        <Text style={styles.cardTitle}>Panduan & Kalkulator Alokasi Budget</Text>
         <Text style={styles.cardHint}>
-          Masukkan estimasi penghasilan bersih bulanan keluarga untuk melihat rekomendasi alokasi
-          terbaik.
+          Masukkan estimasi penghasilan bersih bulanan untuk mensimulasikan pembagian anggaran sehat sebelum menerapkannya di tab Budget.
         </Text>
 
-        <Text style={styles.inputLabel}>Penghasilan Bersih / Bulan (Rp)</Text>
+        <Text style={styles.inputLabel}>Penghasilan Bersih / Bulan (Integer Rupiah)</Text>
         <TextInput
           style={styles.input}
           keyboardType="numeric"
           value={incomeInput}
-          onChangeText={setIncomeInput}
+          onChangeText={(t) => setIncomeInput(t.replace(/[^\d]/g, ""))}
           placeholder="Contoh: 15000000"
           placeholderTextColor="#94A3B8"
         />
@@ -65,7 +63,10 @@ export function BestPracticeScreen() {
                 onPress={() => setSelectedTemplateId(tpl.id)}
               >
                 <Text
-                  style={[styles.templateChipTitle, isSelected && styles.templateChipTitleActive]}
+                  style={[
+                    styles.templateChipTitle,
+                    isSelected && styles.templateChipTitleActive,
+                  ]}
                 >
                   {tpl.name}
                 </Text>
@@ -75,7 +76,9 @@ export function BestPracticeScreen() {
           })}
         </View>
 
-        <Text style={styles.recommendedNote}>Cocok untuk: {activeTemplate.recommended_for}</Text>
+        <Text style={styles.recommendedNote}>
+          Cocok untuk: {activeTemplate.recommended_for}
+        </Text>
 
         <View style={styles.resultList}>
           {allocations.map((item) => (
@@ -110,14 +113,6 @@ export function BestPracticeScreen() {
           ))}
         </View>
       </View>
-      {/* Pengaturan Integrasi Standalone / Backend */}
-      <IntegrationSettingsCard />
-
-      {/* Offline Storage, Backup & Restore */}
-      <BackupRestoreCard />
-
-      {/* Keamanan PIN Lokal */}
-      <PinLockCard />
     </View>
   );
 }
@@ -133,7 +128,13 @@ const styles = StyleSheet.create({
   },
   cardTitle: { fontSize: 16, fontWeight: "700", color: "#0F172A", marginBottom: 4 },
   cardHint: { fontSize: 13, color: "#475569", lineHeight: 19, marginBottom: 12 },
-  inputLabel: { fontSize: 12, fontWeight: "600", color: "#334155", marginBottom: 6, marginTop: 8 },
+  inputLabel: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#334155",
+    marginBottom: 6,
+    marginTop: 8,
+  },
   input: {
     borderWidth: 1,
     borderColor: "#CBD5E1",
@@ -201,7 +202,7 @@ const styles = StyleSheet.create({
     gap: 8,
     marginBottom: 4,
   },
-  ruleTitle: { fontSize: 13, fontWeight: "700", color: "#0F172A", flex: 1 },
+  ruleTitle: { flex: 1, fontSize: 13, fontWeight: "700", color: "#0F172A" },
   targetPill: {
     backgroundColor: "#DCFCE7",
     paddingHorizontal: 8,

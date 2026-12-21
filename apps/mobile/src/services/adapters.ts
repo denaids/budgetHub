@@ -1,0 +1,66 @@
+import type {
+  Account,
+  BudgetLine,
+  MonthlyBudget,
+  SavingsGoal,
+  SyncEventEnvelope,
+  ValidatedOcrDraftResult,
+  V2Category,
+  V2Transaction,
+  WorkspaceMember,
+} from "@budget-hub/shared";
+import type { DriveBackupFileItem } from "./googleDriveClient";
+
+export interface GoogleAuthProvider {
+  getValidAccessToken(): Promise<string>;
+  signOut(): Promise<void>;
+}
+
+export interface PullChangeLogResult {
+  events: SyncEventEnvelope[];
+  nextCursorRow: number;
+  skippedMalformedCount: number;
+}
+
+export interface FamilySheetSnapshotProjection {
+  workspaceId: string;
+  workspaceName: string;
+  members: WorkspaceMember[];
+  accounts: Account[];
+  categories: V2Category[];
+  transactions: V2Transaction[];
+  budgets: MonthlyBudget[];
+  budgetLines: BudgetLine[];
+  savingsGoals: SavingsGoal[];
+}
+
+export interface FamilySheetRepository {
+  ensureFamilySchema(workspaceId: string, workspaceName: string): Promise<{ spreadsheetId: string }>;
+  appendEventsToChangeLog(events: readonly SyncEventEnvelope[]): Promise<{ appended: number; deduplicated: number }>;
+  pullEventsFromChangeLog(fromRowCursor: number, batchSize?: number): Promise<PullChangeLogResult>;
+  projectSnapshotTabs(snapshot: FamilySheetSnapshotProjection): Promise<void>;
+}
+
+export interface DriveFileStorage {
+  uploadReceipt(params: {
+    localUri: string;
+    mimeType: string;
+    fileName: string;
+    fiscalYear: number;
+    month: number;
+  }): Promise<{ fileId: string; webViewLink: string }>;
+  uploadEncryptedBackup(params: {
+    fileName: string;
+    encryptedJson: string;
+  }): Promise<{ fileId: string; name: string }>;
+  listEncryptedBackups(): Promise<DriveBackupFileItem[]>;
+  downloadEncryptedBackup(fileId: string): Promise<string>;
+}
+
+export interface ReceiptExtractionProvider {
+  extractReceiptDraft(params: {
+    localUri: string;
+    mimeType?: string;
+    userHint?: string;
+  }): Promise<ValidatedOcrDraftResult>;
+}

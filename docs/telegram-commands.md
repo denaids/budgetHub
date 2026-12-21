@@ -41,7 +41,7 @@ Bot mendukung format nominal natural bahasa Indonesia (`75000`, `75.000`, `75rb`
 1. Pengguna mengirim **foto struk belanja** atau **screenshot bukti transfer / QRIS**.
    - Pengguna boleh menambahkan *caption* opsional (misal: `belanja bulanan` atau `obat anak`) untuk membantu AI memilih kategori lebih akurat.
 2. Bot membalas: `🔍 Membaca struk belanja dengan AI...`
-3. Gemini 2.5 Flash mengekstrak data menjadi pratinjau (data sementara berlaku 15 menit):
+3. Gemini 3.5 Flash-Lite mengekstrak data menjadi pratinjau (data sementara berlaku 15 menit):
    ```text
    🧾 Hasil Pembacaan Struk
    • Tanggal: 2026-12-17

@@ -1,227 +1,416 @@
 import {
   BackupSnapshotSchema,
+  BackupV2SnapshotSchema,
+  EncryptedBackupEnvelopeSchema,
+  toIntegerRupiah,
+  type Account,
   type BackupRestoreMode,
   type BackupSnapshot,
-  type BudgetPlan,
-  type BudgetRevision,
-  type Category,
-  type Transaction,
+  type BackupV2Snapshot,
+  type BudgetLine,
+  type GoalContribution,
+  type MonthlyBudget,
+  type SavingsGoal,
+  type TransactionItem,
+  type V2Category,
+  type V2Transaction,
+  type Workspace,
 } from "@budget-hub/shared";
+import { File, Paths } from "expo-file-system";
 import { apiFetch } from "../lib/api";
+import { decryptBackupPayload, encryptBackupPayload } from "../services/cryptoBackup";
+import {
+  downloadEncryptedBackupFromDriveMobile,
+  listEncryptedBackupsFromDriveMobile,
+  uploadEncryptedBackupToDriveMobile,
+  type DriveBackupFileItem,
+} from "../services/googleDriveClient";
 import { exportSheetsSnapshotMobile } from "../services/googleSheetsClient";
 import { getIntegrationMode } from "../services/integrationConfig";
 import { getDatabase, getSyncMeta, setSyncMeta } from "./database";
+import { DEFAULT_LOCAL_USER_ID, PERSONAL_WORKSPACE_ID } from "./migrations";
 
 export interface OfflineStorageSummary {
+  workspaces: number;
+  accounts: number;
   categories: number;
-  budget_plans: number;
-  budget_revisions: number;
+  budgets: number;
   transactions: number;
   last_backup_at: string | null;
   last_restore_at: string | null;
+  last_recovery_point_uri: string | null;
 }
 
-/**
- * Mengambil ringkasan jumlah data yang tersimpan offline di SQLite perangkat.
- */
 export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary> {
   const db = await getDatabase();
-  const [cat, plan, rev, tx, lastBackup, lastRestore] = await Promise.all([
-    db.getFirstAsync<{ c: number }>("SELECT COUNT(*) AS c FROM local_categories"),
-    db.getFirstAsync<{ c: number }>("SELECT COUNT(*) AS c FROM local_budget_plans"),
-    db.getFirstAsync<{ c: number }>("SELECT COUNT(*) AS c FROM local_budget_revisions"),
-    db.getFirstAsync<{ c: number }>("SELECT COUNT(*) AS c FROM local_transactions"),
-    getSyncMeta("last_backup_at"),
-    getSyncMeta("last_restore_at"),
-  ]);
+  const [ws, acc, cat, bud, tx, lastBackup, lastRestore, lastRecoveryUri] =
+    await Promise.all([
+      db.getFirstAsync<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM workspaces WHERE deleted_at IS NULL"
+      ),
+      db.getFirstAsync<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM accounts WHERE deleted_at IS NULL"
+      ),
+      db.getFirstAsync<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM categories WHERE deleted_at IS NULL"
+      ),
+      db.getFirstAsync<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM budgets WHERE deleted_at IS NULL"
+      ),
+      db.getFirstAsync<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM transactions WHERE deleted_at IS NULL"
+      ),
+      getSyncMeta("last_backup_at"),
+      getSyncMeta("last_restore_at"),
+      getSyncMeta("last_recovery_point_uri"),
+    ]);
 
   return {
+    workspaces: ws?.c ?? 0,
+    accounts: acc?.c ?? 0,
     categories: cat?.c ?? 0,
-    budget_plans: plan?.c ?? 0,
-    budget_revisions: rev?.c ?? 0,
+    budgets: bud?.c ?? 0,
     transactions: tx?.c ?? 0,
     last_backup_at: lastBackup,
     last_restore_at: lastRestore,
+    last_recovery_point_uri: lastRecoveryUri,
   };
 }
 
 /**
- * Mengekspor seluruh database SQLite lokal menjadi snapshot JSON tervalidasi (siap simpan/share).
+ * Exports full SQLite v2 multi-workspace snapshot.
  */
-export async function createLocalBackupSnapshot(): Promise<BackupSnapshot> {
+export async function createLocalBackupV2Snapshot(): Promise<BackupV2Snapshot> {
   const db = await getDatabase();
 
-  const [catRows, planRows, revRows, txRows] = await Promise.all([
-    db.getAllAsync<{
-      category_id: string;
-      group_name: string;
-      name: string;
-      type: Category["type"];
-      icon: string;
-      is_active: number;
-    }>("SELECT category_id, group_name, name, type, icon, is_active FROM local_categories"),
-    db.getAllAsync<BudgetPlan>(
-      "SELECT plan_id, fiscal_year, month, category_id, initial_amount, revised_amount, effective_amount, notes, updated_at FROM local_budget_plans"
+  const [
+    workspaces,
+    rawAccounts,
+    rawCategories,
+    transactions,
+    transactionItems,
+    budgets,
+    budgetLines,
+    savingsGoals,
+    goalContributions,
+  ] = await Promise.all([
+    db.getAllAsync<Workspace>("SELECT * FROM workspaces"),
+    db.getAllAsync<Omit<Account, "is_archived"> & { is_archived: number }>(
+      "SELECT * FROM accounts"
     ),
-    db.getAllAsync<BudgetRevision>(
-      "SELECT revision_id, fiscal_year, semester, category_id, old_amount, new_amount, delta, reason, approved_by, approved_at FROM local_budget_revisions"
-    ),
-    db.getAllAsync<Transaction>(
-      "SELECT tx_id, tx_date, fiscal_year, month, category_id, amount, merchant, description, payment_method, source, recorded_by, drive_file_id, drive_file_url, status, created_at FROM local_transactions"
-    ),
+    db.getAllAsync<
+      Omit<V2Category, "is_system" | "is_archived"> & {
+        is_system: number;
+        is_archived: number;
+      }
+    >("SELECT * FROM categories"),
+    db.getAllAsync<V2Transaction>("SELECT * FROM transactions"),
+    db.getAllAsync<TransactionItem>("SELECT * FROM transaction_items"),
+    db.getAllAsync<MonthlyBudget>("SELECT * FROM budgets"),
+    db.getAllAsync<BudgetLine>("SELECT * FROM budget_lines"),
+    db.getAllAsync<SavingsGoal>("SELECT * FROM savings_goals"),
+    db.getAllAsync<GoalContribution>("SELECT * FROM goal_contributions"),
   ]);
 
   const now = new Date().toISOString();
-  const snapshot: BackupSnapshot = {
-    schema_version: 1,
+  const snapshot: BackupV2Snapshot = BackupV2SnapshotSchema.parse({
+    schema_version: 2,
     created_at: now,
-    source: "MOBILE_SQLITE",
-    tables: {
-      categories: catRows.map((c) => ({
-        category_id: c.category_id,
-        group: c.group_name,
-        name: c.name,
-        type: c.type,
-        icon: c.icon,
-        is_active: c.is_active === 1,
-      })),
-      budget_plans: planRows,
-      budget_revisions: revRows,
-      transactions: txRows,
-    },
-  };
+    app_version: "0.2.0",
+    workspaces,
+    accounts: rawAccounts.map((a) => ({
+      ...a,
+      opening_balance: toIntegerRupiah(a.opening_balance),
+      is_archived: a.is_archived === 1,
+    })),
+    categories: rawCategories.map((c) => ({
+      ...c,
+      is_system: c.is_system === 1,
+      is_archived: c.is_archived === 1,
+    })),
+    transactions: transactions.map((t) => ({
+      ...t,
+      amount: toIntegerRupiah(t.amount),
+    })),
+    transaction_items: transactionItems,
+    budgets,
+    budget_lines: budgetLines.map((l) => ({
+      ...l,
+      amount: toIntegerRupiah(l.amount),
+    })),
+    savings_goals: savingsGoals.map((g) => ({
+      ...g,
+      target_amount: toIntegerRupiah(g.target_amount),
+    })),
+    goal_contributions: goalContributions.map((gc) => ({
+      ...gc,
+      amount: toIntegerRupiah(gc.amount),
+    })),
+  });
 
   await setSyncMeta("last_backup_at", now);
-  return BackupSnapshotSchema.parse(snapshot);
+  return snapshot;
 }
 
 /**
- * Memulihkan snapshot JSON ke SQLite lokal secara atomik.
- * - Mode REPLACE: mengganti seluruh data lokal dengan isi backup.
- * - Mode MERGE: menggabungkan data backup tanpa menimpa record lokal yang masih PENDING_SYNC.
+ * FR-BKP-05: Never overwrite the current database without creating a recovery point first.
  */
-export async function restoreLocalBackupSnapshot(
-  rawInput: string | BackupSnapshot,
-  mode: BackupRestoreMode = "MERGE"
-): Promise<{
+export async function createPreRestoreRecoveryPoint(): Promise<string | null> {
+  try {
+    const currentSnapshot = await createLocalBackupV2Snapshot();
+    const fileName = `recovery-point-${Date.now()}.json`;
+    const file = new File(Paths.document, fileName);
+    file.write(JSON.stringify(currentSnapshot));
+    await setSyncMeta("last_recovery_point_uri", file.uri);
+    return file.uri;
+  } catch {
+    return null;
+  }
+}
+
+export async function restoreFromLastRecoveryPoint(): Promise<{
+  accounts: number;
   categories: number;
-  budget_plans: number;
-  budget_revisions: number;
   transactions: number;
 }> {
-  const parsedObj = typeof rawInput === "string" ? JSON.parse(rawInput) : rawInput;
-  const snapshot = BackupSnapshotSchema.parse(parsedObj);
+  const uri = await getSyncMeta("last_recovery_point_uri");
+  if (!uri) {
+    throw new Error("Belum ada recovery point lokal yang tersimpan.");
+  }
+  const content = await new File(uri).text();
+  return restoreLocalBackupAnyFormat(content, "REPLACE", undefined, true);
+}
+
+async function applyV2SnapshotToDatabase(
+  snapshot: BackupV2Snapshot,
+  mode: BackupRestoreMode,
+  skipRecoveryPoint = false
+): Promise<{
+  accounts: number;
+  categories: number;
+  budgets: number;
+  transactions: number;
+}> {
+  if (mode === "REPLACE" && !skipRecoveryPoint) {
+    await createPreRestoreRecoveryPoint();
+  }
 
   const db = await getDatabase();
   const now = new Date().toISOString();
 
   await db.withTransactionAsync(async () => {
     if (mode === "REPLACE") {
-      await db.runAsync("DELETE FROM local_categories");
-      await db.runAsync("DELETE FROM local_budget_plans");
-      await db.runAsync("DELETE FROM local_budget_revisions");
-      await db.runAsync("DELETE FROM local_transactions");
-      await db.runAsync("DELETE FROM sync_queue");
+      await db.runAsync("DELETE FROM goal_contributions");
+      await db.runAsync("DELETE FROM savings_goals");
+      await db.runAsync("DELETE FROM budget_lines");
+      await db.runAsync("DELETE FROM budgets");
+      await db.runAsync("DELETE FROM transaction_items");
+      await db.runAsync("DELETE FROM receipts");
+      await db.runAsync("DELETE FROM transactions");
+      await db.runAsync("DELETE FROM categories");
+      await db.runAsync("DELETE FROM accounts");
+      await db.runAsync("DELETE FROM sync_queue_v2");
     }
 
-    for (const c of snapshot.tables.categories) {
+    for (const ws of snapshot.workspaces) {
       await db.runAsync(
-        `INSERT OR REPLACE INTO local_categories (
-          category_id, group_name, name, type, icon, is_active,
-          sync_status, local_updated_at, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'SYNCED', ?, ?)`,
-        [c.category_id, c.group, c.name, c.type, c.icon, c.is_active ? 1 : 0, now, now]
-      );
-    }
-
-    for (const p of snapshot.tables.budget_plans) {
-      const existingPending =
-        mode === "MERGE"
-          ? await db.getFirstAsync<{ plan_id: string }>(
-              "SELECT plan_id FROM local_budget_plans WHERE plan_id = ? AND sync_status = 'PENDING_SYNC'",
-              [p.plan_id]
-            )
-          : null;
-      if (existingPending) continue;
-
-      await db.runAsync(
-        `INSERT OR REPLACE INTO local_budget_plans (
-          plan_id, fiscal_year, month, category_id, initial_amount,
-          revised_amount, effective_amount, notes, updated_at,
-          sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', NULL, ?)`,
+        `INSERT OR REPLACE INTO workspaces (
+          id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          p.plan_id,
-          p.fiscal_year,
-          p.month,
-          p.category_id,
-          p.initial_amount,
-          p.revised_amount,
-          p.effective_amount,
-          p.notes,
-          p.updated_at,
-          now,
+          ws.id,
+          ws.name,
+          ws.type,
+          ws.owner_user_id,
+          ws.currency_code,
+          ws.timezone,
+          ws.created_at,
+          ws.updated_at,
+          ws.deleted_at,
         ]
       );
     }
 
-    for (const r of snapshot.tables.budget_revisions) {
+    for (const acc of snapshot.accounts) {
       await db.runAsync(
-        `INSERT OR REPLACE INTO local_budget_revisions (
-          revision_id, fiscal_year, semester, category_id, old_amount,
-          new_amount, delta, reason, approved_by, approved_at,
-          sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', NULL, ?)`,
+        `INSERT OR REPLACE INTO accounts (
+          id, workspace_id, name, type, opening_balance, is_archived,
+          created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          r.revision_id,
-          r.fiscal_year,
-          r.semester,
-          r.category_id,
-          r.old_amount,
-          r.new_amount,
-          r.delta,
-          r.reason,
-          r.approved_by,
-          r.approved_at,
-          now,
+          acc.id,
+          acc.workspace_id,
+          acc.name,
+          acc.type,
+          toIntegerRupiah(acc.opening_balance),
+          acc.is_archived ? 1 : 0,
+          acc.created_at,
+          acc.updated_at,
+          acc.revision,
+          acc.origin_device_id,
+          acc.deleted_at,
         ]
       );
     }
 
-    for (const t of snapshot.tables.transactions) {
-      const existingPending =
-        mode === "MERGE"
-          ? await db.getFirstAsync<{ tx_id: string }>(
-              "SELECT tx_id FROM local_transactions WHERE tx_id = ? AND sync_status = 'PENDING_SYNC'",
-              [t.tx_id]
-            )
-          : null;
-      if (existingPending) continue;
+    for (const cat of snapshot.categories) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO categories (
+          id, workspace_id, group_name, name, type, parent_id, icon, color,
+          is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          cat.id,
+          cat.workspace_id,
+          cat.group_name,
+          cat.name,
+          cat.type,
+          cat.parent_id,
+          cat.icon,
+          cat.color,
+          cat.is_system ? 1 : 0,
+          cat.is_archived ? 1 : 0,
+          cat.created_at,
+          cat.updated_at,
+          cat.revision,
+          cat.origin_device_id,
+          cat.deleted_at,
+        ]
+      );
+    }
+
+    for (const tx of snapshot.transactions) {
+      if (mode === "MERGE") {
+        const pending = await db.getFirstAsync<{ id: string }>(
+          "SELECT id FROM sync_queue_v2 WHERE entity_type = 'transaction' AND entity_id = ? AND status = 'pending'",
+          [tx.id]
+        );
+        if (pending) continue;
+      }
 
       await db.runAsync(
-        `INSERT OR REPLACE INTO local_transactions (
-          tx_id, tx_date, fiscal_year, month, category_id, amount,
-          merchant, description, payment_method, source, recorded_by,
-          drive_file_id, drive_file_url, local_receipt_uri, status,
-          created_at, sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'SYNCED', NULL, ?)`,
+        `INSERT OR REPLACE INTO transactions (
+          id, workspace_id, type, account_id, destination_account_id, category_id,
+          amount, transaction_date, merchant, note, payment_method,
+          payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
+          created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          t.tx_id,
-          t.tx_date,
-          t.fiscal_year,
-          t.month,
-          t.category_id,
-          t.amount,
-          t.merchant,
-          t.description,
-          t.payment_method,
-          t.source,
-          t.recorded_by,
-          t.drive_file_id,
-          t.drive_file_url,
-          t.status,
-          t.created_at,
-          now,
+          tx.id,
+          tx.workspace_id,
+          tx.type,
+          tx.account_id,
+          tx.destination_account_id,
+          tx.category_id,
+          toIntegerRupiah(tx.amount),
+          tx.transaction_date,
+          tx.merchant,
+          tx.note,
+          tx.payment_method,
+          tx.payer_user_id,
+          tx.beneficiary_user_id,
+          tx.source,
+          tx.status,
+          tx.created_by_user_id,
+          tx.created_at,
+          tx.updated_at,
+          tx.revision,
+          tx.origin_device_id,
+          tx.deleted_at,
+        ]
+      );
+    }
+
+    for (const item of snapshot.transaction_items) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO transaction_items (
+          id, transaction_id, name, quantity_milli, unit_price, line_total, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          item.id,
+          item.transaction_id,
+          item.name,
+          item.quantity_milli,
+          item.unit_price,
+          item.line_total,
+          item.created_at,
+          item.updated_at,
+        ]
+      );
+    }
+
+    for (const bud of snapshot.budgets) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO budgets (
+          id, workspace_id, name, period_type, period_start, period_end,
+          created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          bud.id,
+          bud.workspace_id,
+          bud.name,
+          bud.period_type,
+          bud.period_start,
+          bud.period_end,
+          bud.created_at,
+          bud.updated_at,
+          bud.revision,
+          bud.origin_device_id,
+          bud.deleted_at,
+        ]
+      );
+    }
+
+    for (const line of snapshot.budget_lines) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO budget_lines (
+          id, budget_id, category_id, amount, notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          line.id,
+          line.budget_id,
+          line.category_id,
+          toIntegerRupiah(line.amount),
+          line.notes,
+          line.created_at,
+          line.updated_at,
+        ]
+      );
+    }
+
+    for (const goal of snapshot.savings_goals) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO savings_goals (
+          id, workspace_id, name, target_amount, target_date, linked_account_id,
+          created_at, updated_at, revision, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          goal.id,
+          goal.workspace_id,
+          goal.name,
+          toIntegerRupiah(goal.target_amount),
+          goal.target_date,
+          goal.linked_account_id,
+          goal.created_at,
+          goal.updated_at,
+          goal.revision,
+          goal.deleted_at,
+        ]
+      );
+    }
+
+    for (const gc of snapshot.goal_contributions) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO goal_contributions (
+          id, goal_id, transaction_id, amount, contribution_date, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          gc.id,
+          gc.goal_id,
+          gc.transaction_id,
+          toIntegerRupiah(gc.amount),
+          gc.contribution_date,
+          gc.created_at,
         ]
       );
     }
@@ -230,22 +419,167 @@ export async function restoreLocalBackupSnapshot(
   await setSyncMeta("last_restore_at", now);
 
   return {
-    categories: snapshot.tables.categories.length,
-    budget_plans: snapshot.tables.budget_plans.length,
-    budget_revisions: snapshot.tables.budget_revisions.length,
-    transactions: snapshot.tables.transactions.length,
+    accounts: snapshot.accounts.length,
+    categories: snapshot.categories.length,
+    budgets: snapshot.budgets.length,
+    transactions: snapshot.transactions.length,
   };
 }
 
 /**
- * Restore instan dari Cloud (Google Sheets) ke SQLite lokal — sangat berguna saat ganti HP / install ulang.
+ * Converts a legacy v1 snapshot into v2 records seamlessly so older backup files still restore.
  */
+async function importLegacyV1Snapshot(
+  legacy: BackupSnapshot,
+  mode: BackupRestoreMode
+): Promise<{
+  accounts: number;
+  categories: number;
+  budgets: number;
+  transactions: number;
+}> {
+  if (mode === "REPLACE") {
+    await createPreRestoreRecoveryPoint();
+  }
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  const wsId = PERSONAL_WORKSPACE_ID;
+  const defaultAccId = `${wsId}-acc-cash`;
+
+  await db.withTransactionAsync(async () => {
+    for (const c of legacy.tables.categories) {
+      const catId = `${wsId}-${c.category_id}`;
+      await db.runAsync(
+        `INSERT OR REPLACE INTO categories (
+          id, workspace_id, group_name, name, type, parent_id, icon, color,
+          is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 0, ?, ?, ?, 1, 'import-v1', NULL)`,
+        [
+          catId,
+          wsId,
+          c.group,
+          c.name,
+          c.type === "INCOME" ? "income" : "expense",
+          c.icon,
+          c.is_active ? 0 : 1,
+          now,
+          now,
+        ]
+      );
+    }
+
+    for (const t of legacy.tables.transactions) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO transactions (
+          id, workspace_id, type, account_id, destination_account_id, category_id,
+          amount, transaction_date, merchant, note, payment_method,
+          payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
+          created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, 'expense', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, 'import', 'posted', ?, ?, ?, 1, 'import-v1', NULL)`,
+        [
+          t.tx_id,
+          wsId,
+          defaultAccId,
+          `${wsId}-${t.category_id}`,
+          Math.max(1, toIntegerRupiah(t.amount)),
+          t.tx_date,
+          t.merchant,
+          t.description,
+          t.payment_method,
+          DEFAULT_LOCAL_USER_ID,
+          t.created_at || now,
+          now,
+        ]
+      );
+    }
+  });
+
+  await setSyncMeta("last_restore_at", now);
+  return {
+    accounts: 0,
+    categories: legacy.tables.categories.length,
+    budgets: legacy.tables.budget_plans.length,
+    transactions: legacy.tables.transactions.length,
+  };
+}
+
+/**
+ * Supports Encrypted Backup Envelope, Backup v2 JSON, and Legacy Backup v1 JSON.
+ */
+export async function restoreLocalBackupAnyFormat(
+  rawInput: string | unknown,
+  mode: BackupRestoreMode = "MERGE",
+  passphrase?: string,
+  skipRecoveryPoint = false
+): Promise<{
+  accounts: number;
+  categories: number;
+  budgets: number;
+  transactions: number;
+}> {
+  let parsedObj = typeof rawInput === "string" ? JSON.parse(rawInput) : rawInput;
+
+  const encCheck = EncryptedBackupEnvelopeSchema.safeParse(parsedObj);
+  if (encCheck.success) {
+    if (!passphrase) {
+      throw new Error("File backup ini terenkripsi. Masukkan kata sandi backup untuk memulihkan.");
+    }
+    const decryptedJson = decryptBackupPayload(encCheck.data, passphrase);
+    parsedObj = JSON.parse(decryptedJson);
+  }
+
+  const v2Check = BackupV2SnapshotSchema.safeParse(parsedObj);
+  if (v2Check.success) {
+    return applyV2SnapshotToDatabase(v2Check.data, mode, skipRecoveryPoint);
+  }
+
+  const v1Check = BackupSnapshotSchema.safeParse(parsedObj);
+  if (v1Check.success) {
+    return importLegacyV1Snapshot(v1Check.data, mode);
+  }
+
+  throw new Error("Format file backup tidak dikenali atau skema tidak valid.");
+}
+
+export async function exportEncryptedBackupString(passphrase: string): Promise<string> {
+  const snapshot = await createLocalBackupV2Snapshot();
+  const envelope = encryptBackupPayload(JSON.stringify(snapshot), passphrase);
+  return JSON.stringify(envelope, null, 2);
+}
+
+export async function uploadEncryptedBackupToCloud(
+  passphrase: string
+): Promise<{ fileId: string; name: string }> {
+  const encryptedJson = await exportEncryptedBackupString(passphrase);
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const fileName = `budgethub-backup-${stamp}.bhbak.json`;
+  return uploadEncryptedBackupToDriveMobile({ fileName, encryptedJson });
+}
+
+export async function listCloudEncryptedBackups(): Promise<DriveBackupFileItem[]> {
+  return listEncryptedBackupsFromDriveMobile();
+}
+
+export async function restoreEncryptedBackupFromCloud(params: {
+  fileId: string;
+  passphrase: string;
+  mode: BackupRestoreMode;
+}): Promise<{
+  accounts: number;
+  categories: number;
+  budgets: number;
+  transactions: number;
+}> {
+  const encryptedContent = await downloadEncryptedBackupFromDriveMobile(params.fileId);
+  return restoreLocalBackupAnyFormat(encryptedContent, params.mode, params.passphrase);
+}
+
 export async function restoreFromCloudSheets(mode: BackupRestoreMode = "MERGE") {
   const integrationMode = await getIntegrationMode();
   if (integrationMode === "standalone") {
     const snapshot = await exportSheetsSnapshotMobile();
-    return restoreLocalBackupSnapshot(snapshot, mode);
+    return restoreLocalBackupAnyFormat(snapshot, mode);
   }
   const res = await apiFetch<{ data: BackupSnapshot }>("/api/backup/export");
-  return restoreLocalBackupSnapshot(res.data, mode);
+  return restoreLocalBackupAnyFormat(res.data, mode);
 }

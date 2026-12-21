@@ -1,4 +1,4 @@
-import type { SyncStats } from "@budget-hub/shared";
+import type { V2TransactionType, Workspace } from "@budget-hub/shared";
 import {
   Inter_400Regular,
   Inter_500Medium,
@@ -12,6 +12,7 @@ import { StatusBar } from "expo-status-bar";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -23,13 +24,34 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { BrandLogo } from "./src/components/BrandLogo";
 import { FeatureIcon, type FeatureIconName } from "./src/components/FeatureIcon";
-import { getDatabase, getSyncMeta } from "./src/db/database";
-import { getSyncStats, runFullSync } from "./src/db/syncService";
+import { TransactionComposerModal } from "./src/components/TransactionComposerModal";
+import { getDatabase, getSyncMeta, setSyncMeta } from "./src/db/database";
+import {
+  FAMILY_WORKSPACE_ID,
+  PERSONAL_WORKSPACE_ID,
+  getActiveWorkspace,
+  listWorkspaces,
+  switchActiveWorkspace,
+  type V2TransactionRich,
+} from "./src/db/repositories";
+import {
+  getSyncStats,
+  runFullSync,
+  type ExtendedSyncStats,
+} from "./src/db/syncService";
+import { translations, type Language } from "./src/i18n/translations";
+import { ActivityScreen } from "./src/screens/ActivityScreen";
 import { BestPracticeScreen } from "./src/screens/BestPracticeScreen";
-import { MonitoringScreen } from "./src/screens/MonitoringScreen";
-import { PlanningScreen } from "./src/screens/PlanningScreen";
-import { RealisasiScreen } from "./src/screens/RealisasiScreen";
-import { RevisionScreen } from "./src/screens/RevisionScreen";
+import { BudgetScreen } from "./src/screens/BudgetScreen";
+import { FamilyScreen } from "./src/screens/FamilyScreen";
+import { HomeScreen } from "./src/screens/HomeScreen";
+import { ReportsScreen } from "./src/screens/ReportsScreen";
+import { SettingsScreen } from "./src/screens/SettingsScreen";
+import {
+  getIntegrationConfig,
+  hasAppPinConfigured,
+  verifyAppPin,
+} from "./src/services/integrationConfig";
 import { colors } from "./src/theme/colors";
 import { typography } from "./src/theme/typography";
 
@@ -49,19 +71,12 @@ function hideNativeBootSplash() {
       BootSplash.hide({ fade: true }).catch(() => {});
     }
   } catch {
-    // Ignore bila native module tidak terdaftar
+    // Ignore when native module is absent in Expo Go
   }
 }
 
-type TabKey = "monitoring" | "realisasi" | "perencanaan" | "revisi" | "panduan";
-
-const TABS: { key: TabKey; label: string; icon: FeatureIconName }[] = [
-  { key: "monitoring", label: "Monitoring", icon: "dashboard" },
-  { key: "realisasi", label: "Realisasi", icon: "expense" },
-  { key: "perencanaan", label: "Rencana", icon: "calendar" },
-  { key: "revisi", label: "Revisi S2", icon: "budget" },
-  { key: "panduan", label: "Panduan", icon: "family" },
-];
+type PrimaryTabKey = "home" | "budget" | "activity" | "reports" | "family";
+type ActiveScreenKey = PrimaryTabKey | "panduan" | "settings";
 
 export default function App() {
   const [fontsLoaded] = useFonts({
@@ -71,40 +86,75 @@ export default function App() {
     "Inter-Bold": Inter_700Bold,
   });
 
-  const [activeTab, setActiveTab] = useState<TabKey>("monitoring");
+  const [activeScreen, setActiveScreen] = useState<ActiveScreenKey>("home");
+  const [lang, setLang] = useState<Language>("id");
   const [dbReady, setDbReady] = useState(false);
+
+  // PIN Lock (salted hash in SecureStore)
   const [locked, setLocked] = useState(false);
-  const [savedPin, setSavedPin] = useState<string | null>(null);
   const [pinAttempt, setPinAttempt] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
+
+  // Onboarding
+  const [showOnboarding, setShowOnboarding] = useState(false);
+
+  // Multi-Workspace state
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [activeWorkspace, setActiveWorkspace] = useState<Workspace | null>(null);
+
+  // Transaction Composer modal
+  const [composerVisible, setComposerVisible] = useState(false);
+  const [composerInitialType, setComposerInitialType] =
+    useState<V2TransactionType>("expense");
+  const [composerAutoScan, setComposerAutoScan] = useState(false);
+  const [editingTx, setEditingTx] = useState<V2TransactionRich | null>(null);
+
+  // Sync state
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
-  const [syncStats, setSyncStats] = useState<SyncStats>({
+  const [syncStats, setSyncStats] = useState<ExtendedSyncStats>({
     pending_count: 0,
     failed_count: 0,
     conflict_count: 0,
     last_synced_at: null,
     overall_status: "SYNCED",
+    ui_state: "PERSONAL_LOCAL",
+    last_error_message: null,
   });
 
-  const refreshSyncStats = useCallback(async () => {
-    const stats = await getSyncStats();
+  const t = translations[lang];
+
+  const refreshAppState = useCallback(async (wsIdOverride?: string) => {
+    const [wsList, currentWs, cfg] = await Promise.all([
+      listWorkspaces(),
+      getActiveWorkspace(),
+      getIntegrationConfig(),
+    ]);
+    setWorkspaces(wsList);
+    setActiveWorkspace(currentWs);
+    setLang(cfg.language);
+    const stats = await getSyncStats(wsIdOverride ?? currentWs.id);
     setSyncStats(stats);
   }, []);
 
   useEffect(() => {
     (async () => {
       await getDatabase();
-      const pin = await getSyncMeta("app_pin");
-      if (pin) {
-        setSavedPin(pin);
+      const [pinConfigured, onboarded] = await Promise.all([
+        hasAppPinConfigured(),
+        getSyncMeta("onboarding_v2_completed"),
+      ]);
+      if (pinConfigured) {
         setLocked(true);
       }
+      if (!onboarded) {
+        setShowOnboarding(true);
+      }
+      await refreshAppState();
       setDbReady(true);
-      await refreshSyncStats();
     })();
-  }, [refreshSyncStats]);
+  }, [refreshAppState]);
 
   useEffect(() => {
     if (dbReady && fontsLoaded) {
@@ -113,14 +163,24 @@ export default function App() {
     }
   }, [dbReady, fontsLoaded]);
 
-  const handleUnlock = () => {
-    if (pinAttempt.trim() === savedPin) {
+  const handleUnlock = async () => {
+    const ok = await verifyAppPin(pinAttempt);
+    if (ok) {
       setLocked(false);
       setPinAttempt("");
       setPinError(null);
     } else {
-      setPinError("PIN salah. Coba lagi.");
+      setPinError("PIN salah. Silakan coba lagi.");
     }
+  };
+
+  const handleSwitchWorkspace = async (workspaceId: string) => {
+    const ws = await switchActiveWorkspace(workspaceId);
+    setActiveWorkspace(ws);
+    setSyncMessage(null);
+    const stats = await getSyncStats(ws.id);
+    setSyncStats(stats);
+    setRefreshTrigger((n) => n + 1);
   };
 
   const handleSync = async () => {
@@ -132,30 +192,71 @@ export default function App() {
       setSyncStats(result.stats);
       setRefreshTrigger((n) => n + 1);
       setSyncMessage(
-        `Sinkron selesai (${result.pushed} terkirim, ${result.transactionsPulled} transaksi & ${result.categoriesPulled} kategori diperbarui).`
+        `Sinkron Family selesai (${result.pushed} terkirim, ${result.eventsPulled} pembaruan diterima${
+          result.conflictsDetected > 0 ? `, ${result.conflictsDetected} konflik perlu ditinjau` : ""
+        }).`
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Server tidak terjangkau (mode offline)";
-      setSyncMessage(`Mode offline: ${msg}`);
-      await refreshSyncStats();
+      const msg = err instanceof Error ? err.message : "Tidak dapat menjangkau Google Sheets";
+      setSyncMessage(msg);
+      await refreshAppState();
     } finally {
       setSyncing(false);
     }
   };
 
-  const syncBadgeColor =
-    syncStats.overall_status === "ERROR"
-      ? colors.danger
-      : syncStats.overall_status === "PENDING"
-        ? colors.accent
-        : colors.success;
+  const openQuickComposer = (type: V2TransactionType, scan = false) => {
+    setEditingTx(null);
+    setComposerInitialType(type);
+    setComposerAutoScan(scan);
+    setComposerVisible(true);
+  };
 
-  const syncBadgeText =
-    syncStats.overall_status === "ERROR"
-      ? `${syncStats.failed_count + syncStats.conflict_count} gagal sinkron`
-      : syncStats.overall_status === "PENDING"
-        ? `${syncStats.pending_count} menunggu sinkron`
-        : "Local Tersinkron";
+  const openEditComposer = (tx: V2TransactionRich) => {
+    setEditingTx(tx);
+    setComposerInitialType(tx.type);
+    setComposerAutoScan(false);
+    setComposerVisible(true);
+  };
+
+  const completeOnboarding = async (targetWorkspaceId: string, goSettings = false) => {
+    await setSyncMeta("onboarding_v2_completed", "true");
+    await handleSwitchWorkspace(targetWorkspaceId);
+    setShowOnboarding(false);
+    if (goSettings) {
+      setActiveScreen("settings");
+    }
+  };
+
+  const primaryTabs: { key: PrimaryTabKey; label: string; icon: FeatureIconName }[] = [
+    { key: "home", label: t.home, icon: "dashboard" },
+    { key: "budget", label: t.budget, icon: "budget" },
+    { key: "activity", label: t.activity, icon: "expense" },
+    { key: "reports", label: t.reports, icon: "report" },
+    { key: "family", label: t.family, icon: "family" },
+  ];
+
+  const syncDotColor =
+    syncStats.ui_state === "PERSONAL_LOCAL"
+      ? "#0EA5E9"
+      : syncStats.overall_status === "ERROR"
+        ? colors.danger
+        : syncStats.overall_status === "PENDING"
+          ? colors.accent
+          : colors.success;
+
+  const syncStatusLabel =
+    syncStats.ui_state === "PERSONAL_LOCAL"
+      ? "Workspace Pribadi (Lokal & Privat)"
+      : syncStats.ui_state === "PERMISSION_EXPIRED"
+        ? "Izin Google Kedaluwarsa — Login Ulang"
+        : syncStats.ui_state === "CONFLICT_NEEDS_ATTENTION"
+          ? `${syncStats.conflict_count} Konflik Perlu Ditinjau`
+          : syncStats.ui_state === "SYNC_FAILED"
+            ? `${syncStats.failed_count} Gagal Sinkron (Ketuk Ulangi)`
+            : syncStats.ui_state === "READY_TO_SYNC"
+              ? `${syncStats.pending_count} Menunggu Sinkron`
+              : "Family Tersinkron";
 
   if (locked) {
     return (
@@ -193,98 +294,222 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <SafeAreaView style={styles.container}>
-      <StatusBar style="dark" />
-      <View style={styles.header}>
-        <View style={styles.headerTopRow}>
-          <View style={styles.brandCol}>
-            <BrandLogo height={50} />
-          </View>
-          <TouchableOpacity
-            style={[styles.syncButton, syncing && styles.syncButtonDisabled]}
-            onPress={handleSync}
-            disabled={syncing || !dbReady}
-          >
-            {syncing ? (
-              <ActivityIndicator size="small" color={colors.white} />
-            ) : (
-              <View style={styles.syncBtnInner}>
-                <FeatureIcon name="sync" size={14} color={colors.white} />
-                <Text style={styles.syncButtonText}>Sinkronkan</Text>
-              </View>
-            )}
-          </TouchableOpacity>
-        </View>
-
-        <View style={styles.syncStatusRow}>
-          <View style={[styles.syncDot, { backgroundColor: syncBadgeColor }]} />
-          <Text style={styles.syncStatusText}>
-            {dbReady ? syncBadgeText : "Menyiapkan penyimpanan local..."}
-          </Text>
-          {syncStats.last_synced_at && (
-            <Text style={styles.syncTimestamp}>
-              • Terakhir: {new Date(syncStats.last_synced_at).toLocaleTimeString("id-ID")}
-            </Text>
-          )}
-        </View>
-        {syncMessage && <Text style={styles.syncFeedback}>{syncMessage}</Text>}
-      </View>
-
-      <ScrollView contentContainerStyle={styles.content}>
-        {activeTab === "monitoring" && dbReady && (
-          <MonitoringScreen refreshTrigger={refreshTrigger} />
-        )}
-
-        {activeTab === "realisasi" && dbReady && (
-          <RealisasiScreen
-            refreshTrigger={refreshTrigger}
-            onDataChanged={() => {
-              refreshSyncStats();
-              setRefreshTrigger((n) => n + 1);
-            }}
-          />
-        )}
-
-        {activeTab === "perencanaan" && dbReady && (
-          <PlanningScreen
-            refreshTrigger={refreshTrigger}
-            onDataChanged={() => {
-              refreshSyncStats();
-              setRefreshTrigger((n) => n + 1);
-            }}
-          />
-        )}
-
-        {activeTab === "revisi" && dbReady && (
-          <RevisionScreen
-            refreshTrigger={refreshTrigger}
-            onDataChanged={() => {
-              refreshSyncStats();
-              setRefreshTrigger((n) => n + 1);
-            }}
-          />
-        )}
-
-        {activeTab === "panduan" && <BestPracticeScreen />}
-      </ScrollView>
-
-      <View style={styles.tabBar}>
-        {TABS.map((tab) => {
-          const isActive = tab.key === activeTab;
-          const iconColor = isActive ? colors.primary : colors.muted;
-          return (
+        <StatusBar style="dark" />
+        {/* Header with Panduan & Settings shortcuts + Family Sync */}
+        <View style={styles.header}>
+          <View style={styles.headerTopRow}>
             <TouchableOpacity
-              key={tab.key}
-              style={[styles.tabItem, isActive && styles.tabItemActive]}
-              onPress={() => setActiveTab(tab.key)}
+              style={styles.brandCol}
+              onPress={() => setActiveScreen("home")}
             >
-              <FeatureIcon name={tab.icon} size={18} color={iconColor} />
-              <Text style={[styles.tabLabel, isActive && styles.tabLabelActive]}>
-                {tab.label}
-              </Text>
+              <BrandLogo height={44} />
             </TouchableOpacity>
-          );
-        })}
-      </View>
+
+            <View style={styles.headerActions}>
+              <TouchableOpacity
+                style={[
+                  styles.topUtilChip,
+                  activeScreen === "panduan" && styles.topUtilChipActive,
+                ]}
+                onPress={() => setActiveScreen("panduan")}
+              >
+                <Text
+                  style={[
+                    styles.topUtilText,
+                    activeScreen === "panduan" && styles.topUtilTextActive,
+                  ]}
+                >
+                  {t.guide}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.topUtilChip,
+                  activeScreen === "settings" && styles.topUtilChipActive,
+                ]}
+                onPress={() => setActiveScreen("settings")}
+              >
+                <FeatureIcon
+                  name="settings"
+                  size={15}
+                  color={activeScreen === "settings" ? colors.white : colors.primary}
+                />
+              </TouchableOpacity>
+
+              {activeWorkspace?.type === "family" && (
+                <TouchableOpacity
+                  style={[styles.syncButton, syncing && styles.syncButtonDisabled]}
+                  onPress={handleSync}
+                  disabled={syncing || !dbReady}
+                >
+                  {syncing ? (
+                    <ActivityIndicator size="small" color={colors.white} />
+                  ) : (
+                    <View style={styles.syncBtnInner}>
+                      <FeatureIcon name="sync" size={13} color={colors.white} />
+                      <Text style={styles.syncButtonText}>Sync</Text>
+                    </View>
+                  )}
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+
+          <View style={styles.syncStatusRow}>
+            <View style={[styles.syncDot, { backgroundColor: syncDotColor }]} />
+            <Text style={styles.syncStatusText}>
+              {dbReady ? syncStatusLabel : "Menyiapkan SQLite v2..."}
+            </Text>
+            {activeWorkspace?.type === "family" && syncStats.last_synced_at && (
+              <Text style={styles.syncTimestamp}>
+                • {new Date(syncStats.last_synced_at).toLocaleTimeString("id-ID")}
+              </Text>
+            )}
+          </View>
+          {syncMessage && <Text style={styles.syncFeedback}>{syncMessage}</Text>}
+        </View>
+
+        {/* Main Screen Content */}
+        <ScrollView contentContainerStyle={styles.content}>
+          {dbReady && activeWorkspace && activeScreen === "home" && (
+            <HomeScreen
+              workspace={activeWorkspace}
+              workspaces={workspaces}
+              refreshTrigger={refreshTrigger}
+              onSwitchWorkspace={handleSwitchWorkspace}
+              onOpenQuickTransaction={openQuickComposer}
+              onEditTransaction={openEditComposer}
+              onNavigateTab={(tab) => setActiveScreen(tab)}
+              onDataChanged={() => {
+                refreshAppState();
+                setRefreshTrigger((n) => n + 1);
+              }}
+            />
+          )}
+
+          {dbReady && activeWorkspace && activeScreen === "budget" && (
+            <BudgetScreen
+              workspace={activeWorkspace}
+              refreshTrigger={refreshTrigger}
+              onDataChanged={() => {
+                refreshAppState();
+                setRefreshTrigger((n) => n + 1);
+              }}
+            />
+          )}
+
+          {dbReady && activeWorkspace && activeScreen === "activity" && (
+            <ActivityScreen
+              workspace={activeWorkspace}
+              refreshTrigger={refreshTrigger}
+              onAddTransaction={() => openQuickComposer("expense", false)}
+              onEditTransaction={openEditComposer}
+              onDataChanged={() => {
+                refreshAppState();
+                setRefreshTrigger((n) => n + 1);
+              }}
+            />
+          )}
+
+          {dbReady && activeWorkspace && activeScreen === "reports" && (
+            <ReportsScreen
+              workspace={activeWorkspace}
+              refreshTrigger={refreshTrigger}
+            />
+          )}
+
+          {dbReady && activeScreen === "family" && (
+            <FamilyScreen
+              refreshTrigger={refreshTrigger}
+              syncing={syncing}
+              onTriggerSync={handleSync}
+              onOpenSettings={() => setActiveScreen("settings")}
+              onDataChanged={() => {
+                refreshAppState();
+                setRefreshTrigger((n) => n + 1);
+              }}
+            />
+          )}
+
+          {activeScreen === "panduan" && <BestPracticeScreen />}
+
+          {activeScreen === "settings" && (
+            <SettingsScreen
+              onChanged={() => {
+                refreshAppState();
+                setRefreshTrigger((n) => n + 1);
+              }}
+            />
+          )}
+        </ScrollView>
+
+        {/* 5 Primary Bottom Tabs */}
+        <View style={styles.tabBar}>
+          {primaryTabs.map((tab) => {
+            const isActive = tab.key === activeScreen;
+            const iconColor = isActive ? colors.primary : colors.muted;
+            return (
+              <TouchableOpacity
+                key={tab.key}
+                style={[styles.tabItem, isActive && styles.tabItemActive]}
+                onPress={() => setActiveScreen(tab.key)}
+              >
+                <FeatureIcon name={tab.icon} size={18} color={iconColor} />
+                <Text style={[styles.tabLabel, isActive && styles.tabLabelActive]}>
+                  {tab.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        {/* Global Transaction & OCR Draft Composer Modal */}
+        {activeWorkspace && (
+          <TransactionComposerModal
+            visible={composerVisible}
+            workspace={activeWorkspace}
+            initialType={composerInitialType}
+            autoStartScan={composerAutoScan}
+            editingTransaction={editingTx}
+            onClose={() => setComposerVisible(false)}
+            onSaved={() => {
+              refreshAppState();
+              setRefreshTrigger((n) => n + 1);
+            }}
+          />
+        )}
+
+        {/* First-Run Onboarding Modal */}
+        <Modal visible={showOnboarding} transparent animationType="fade">
+          <View style={styles.onboardBackdrop}>
+            <View style={styles.onboardCard}>
+              <BrandLogo height={48} />
+              <Text style={styles.onboardTitle}>Selamat Datang di Budget-Hub Family</Text>
+              <Text style={styles.onboardDesc}>
+                • Offline-First: Seluruh data utama tersimpan aman di SQLite perangkat Anda.{"\n"}
+                • Workspace Pribadi terisolasi & tidak pernah disinkronkan ke Google Sheet keluarga.{"\n"}
+                • Workspace Keluarga bertukar data melalui Google Spreadsheet bersama & backup terenkripsi di Google Drive.
+              </Text>
+              <TouchableOpacity
+                style={styles.onboardPrimaryBtn}
+                onPress={() => completeOnboarding(PERSONAL_WORKSPACE_ID, false)}
+              >
+                <Text style={styles.onboardPrimaryText}>
+                  Mulai dengan Workspace Pribadi (Offline)
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.onboardSecondaryBtn}
+                onPress={() => completeOnboarding(FAMILY_WORKSPACE_ID, true)}
+              >
+                <Text style={styles.onboardSecondaryText}>
+                  Hubungkan Akun Google & Workspace Keluarga
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
       </SafeAreaView>
     </SafeAreaProvider>
   );
@@ -293,9 +518,9 @@ export default function App() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.background },
   header: {
-    paddingHorizontal: 18,
-    paddingTop: 16,
-    paddingBottom: 12,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 10,
     backgroundColor: colors.white,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
@@ -304,33 +529,48 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    gap: 12,
+    gap: 8,
   },
   brandCol: { flex: 1 },
+  headerActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  topUtilChip: {
+    backgroundColor: colors.surface,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  topUtilChipActive: { backgroundColor: colors.primary },
+  topUtilText: {
+    fontSize: 11,
+    fontFamily: typography.family.semibold,
+    color: colors.primary,
+  },
+  topUtilTextActive: { color: colors.white },
   syncButton: {
     backgroundColor: colors.primary,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
-    minWidth: 104,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 9,
     alignItems: "center",
   },
-  syncBtnInner: { flexDirection: "row", alignItems: "center", gap: 6 },
+  syncBtnInner: { flexDirection: "row", alignItems: "center", gap: 5 },
   syncButtonDisabled: { opacity: 0.6 },
   syncButtonText: {
     color: colors.white,
-    fontSize: typography.size.xs,
+    fontSize: 11,
     fontFamily: typography.family.semibold,
   },
   syncStatusRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    marginTop: 10,
+    marginTop: 8,
   },
   syncDot: { width: 8, height: 8, borderRadius: 4 },
   syncStatusText: {
-    fontSize: typography.size.xs,
+    fontSize: 11,
     fontFamily: typography.family.semibold,
     color: colors.text,
   },
@@ -345,7 +585,7 @@ const styles = StyleSheet.create({
     color: colors.primary,
     marginTop: 4,
   },
-  content: { padding: 16, gap: 12 },
+  content: { padding: 14, gap: 12 },
   tabBar: {
     flexDirection: "row",
     backgroundColor: colors.white,
@@ -427,4 +667,32 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontFamily: typography.family.bold,
   },
+  onboardBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(15,23,42,0.55)",
+    justifyContent: "center",
+    padding: 20,
+  },
+  onboardCard: {
+    backgroundColor: colors.white,
+    borderRadius: 18,
+    padding: 20,
+    gap: 12,
+  },
+  onboardTitle: { fontSize: 18, fontWeight: "700", color: colors.text },
+  onboardDesc: { fontSize: 13, color: "#475569", lineHeight: 20 },
+  onboardPrimaryBtn: {
+    backgroundColor: colors.primary,
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  onboardPrimaryText: { color: colors.white, fontSize: 13, fontWeight: "700" },
+  onboardSecondaryBtn: {
+    backgroundColor: colors.surface,
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  onboardSecondaryText: { color: colors.primary, fontSize: 13, fontWeight: "700" },
 });

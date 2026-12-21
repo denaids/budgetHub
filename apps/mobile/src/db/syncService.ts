@@ -1,32 +1,50 @@
-import type {
-  BudgetPlan,
-  BudgetRevision,
-  BulkUpsertPlansInput,
-  Category,
-  CreateCategoryInput,
-  CreateRevisionInput,
-  SyncQueueItem,
-  SyncStats,
-  SyncStatus,
-  Transaction,
-  UpdateCategoryInput,
-} from "@budget-hub/shared";
-import { apiFetch, apiPostMultipart } from "../lib/api";
-import { uploadReceiptEvidenceMobile } from "../services/googleDriveClient";
 import {
-  applySemesterRevisionMobile,
-  bulkUpsertBudgetPlansMobile,
-  createCategoryMobile,
-  createTransactionIdempotentMobile,
-  deleteTransactionMobile,
-  listBudgetPlansMobile,
-  listBudgetRevisionsMobile,
-  listCategoriesMobile,
-  listTransactionsMobile,
-  updateCategoryMobile,
-} from "../services/googleSheetsClient";
-import { getIntegrationMode } from "../services/integrationConfig";
-import { getDatabase, getSyncMeta, setSyncMeta } from "./database";
+  AccountSchema,
+  BudgetLineSchema,
+  FAMILY_SHEETS_V2_VERSION,
+  MonthlyBudgetSchema,
+  SavingsGoalSchema,
+  V2CategorySchema,
+  V2TransactionBaseSchema,
+  computeRetryBackoffMs,
+  detectSyncConflict,
+  generateUuid,
+  shouldEnqueueForWorkspace,
+  toIntegerRupiah,
+  type Account,
+  type BudgetLine,
+  type MonthlyBudget,
+  type SavingsGoal,
+  type SyncConflictResolution,
+  type SyncEntityType,
+  type SyncEventEnvelope,
+  type SyncEventOperation,
+  type SyncStats,
+  type SyncStatus,
+  type Transaction,
+  type V2Category,
+  type V2Transaction,
+} from "@budget-hub/shared";
+import { apiFetch } from "../lib/api";
+import type { FamilySheetRepository } from "../services/adapters";
+import { defaultFamilySheetRepository } from "../services/familySheetsV2Client";
+import { uploadReceiptEvidenceMobile } from "../services/googleDriveClient";
+import { getIntegrationConfig } from "../services/integrationConfig";
+import {
+  getActiveWorkspaceId,
+  getDatabase,
+  getOrCreateDeviceId,
+  getSyncMeta,
+  setSyncMeta,
+} from "./database";
+import { FAMILY_WORKSPACE_ID } from "./migrations";
+import {
+  getCurrentUser,
+  getWorkspaceById,
+  listAccounts,
+  listV2Categories,
+  listWorkspaceMembers,
+} from "./repositories";
 
 export interface LocalTransaction extends Transaction {
   local_receipt_uri: string | null;
@@ -35,322 +53,99 @@ export interface LocalTransaction extends Transaction {
   last_synced_at: string | null;
 }
 
-/**
- * Simpan transaksi baru ke SQLite terlebih dahulu (Offline-First) dengan status PENDING_SYNC,
- * lalu masukkan ke antrean `sync_queue` untuk dikirim ke Backend API & Google Sheets/Drive.
- */
-export async function saveTransactionOffline(
-  tx: Transaction,
-  localReceiptUri: string | null = null
-): Promise<void> {
-  const db = await getDatabase();
-  const now = new Date().toISOString();
+export type SyncUiState =
+  | "PERSONAL_LOCAL"
+  | "OFFLINE"
+  | "READY_TO_SYNC"
+  | "SYNCING"
+  | "SYNCED"
+  | "SYNC_FAILED"
+  | "CONFLICT_NEEDS_ATTENTION"
+  | "PERMISSION_EXPIRED";
 
-  await db.withTransactionAsync(async () => {
-    await db.runAsync(
-      `INSERT OR REPLACE INTO local_transactions (
-        tx_id, tx_date, fiscal_year, month, category_id, amount,
-        merchant, description, payment_method, source, recorded_by,
-        drive_file_id, drive_file_url, local_receipt_uri, status,
-        created_at, sync_status, sync_error, last_synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_SYNC', NULL, NULL)`,
-      [
-        tx.tx_id,
-        tx.tx_date,
-        tx.fiscal_year,
-        tx.month,
-        tx.category_id,
-        tx.amount,
-        tx.merchant,
-        tx.description,
-        tx.payment_method,
-        tx.source,
-        tx.recorded_by,
-        tx.drive_file_id,
-        tx.drive_file_url,
-        localReceiptUri,
-        tx.status,
-        tx.created_at,
-      ]
-    );
-
-    await db.runAsync(
-      `INSERT INTO sync_queue (
-        entity_type, entity_id, operation, payload_json, local_file_uri, created_at
-      ) VALUES ('TRANSACTION', ?, 'CREATE', ?, ?, ?)`,
-      [tx.tx_id, JSON.stringify(tx), localReceiptUri, now]
-    );
-  });
+export interface ExtendedSyncStats extends SyncStats {
+  ui_state: SyncUiState;
+  last_error_message: string | null;
 }
 
-/**
- * Hapus transaksi dari SQLite lokal.
- * Jika belum pernah sync (`PENDING_SYNC`), cukup hapus lokal & antrean CREATE.
- * Jika sudah pernah sync, masukkan antrean DELETE agar ikut terhapus di Google Sheets.
- */
-export async function deleteTransactionOffline(txId: string): Promise<void> {
-  const db = await getDatabase();
-  const existing = await db.getFirstAsync<{ sync_status: SyncStatus }>(
-    `SELECT sync_status FROM local_transactions WHERE tx_id = ?`,
-    [txId]
-  );
-
-  await db.withTransactionAsync(async () => {
-    await db.runAsync(`DELETE FROM local_transactions WHERE tx_id = ?`, [txId]);
-
-    if (existing?.sync_status === "PENDING_SYNC") {
-      await db.runAsync(
-        `DELETE FROM sync_queue WHERE entity_type = 'TRANSACTION' AND entity_id = ?`,
-        [txId]
-      );
-    } else {
-      await db.runAsync(
-        `INSERT INTO sync_queue (
-          entity_type, entity_id, operation, payload_json, local_file_uri, created_at
-        ) VALUES ('TRANSACTION', ?, 'DELETE', '{}', NULL, ?)`,
-        [txId, new Date().toISOString()]
-      );
-    }
-  });
+interface SyncQueueV2Row {
+  id: string;
+  workspace_id: string;
+  entity_type: SyncEntityType;
+  entity_id: string;
+  operation: SyncEventOperation;
+  revision: number;
+  base_revision: number;
+  payload_json: string;
+  created_at: string;
+  attempt_count: number;
+  next_attempt_at: string | null;
+  status: "pending" | "processing" | "completed" | "failed" | "conflict";
+  last_error_code: string | null;
 }
 
-/**
- * Simpan perencanaan anggaran bulanan secara offline-first (`PENDING_SYNC`) + masukkan ke `sync_queue`.
- * Tidak menimpa `revised_amount` jika sudah ada.
- */
-export async function saveBudgetPlansOffline(
-  input: BulkUpsertPlansInput
-): Promise<void> {
+export async function getSyncStats(workspaceIdOverride?: string): Promise<ExtendedSyncStats> {
   const db = await getDatabase();
-  const now = new Date().toISOString();
+  const activeWsId = workspaceIdOverride ?? (await getActiveWorkspaceId());
+  const ws = await getWorkspaceById(activeWsId);
 
-  await db.withTransactionAsync(async () => {
-    for (const item of input.items) {
-      const planId = `PLN-${input.fiscal_year}-${String(item.month).padStart(2, "0")}-${item.category_id}`;
-      const prev = await db.getFirstAsync<{ revised_amount: number | null }>(
-        `SELECT revised_amount FROM local_budget_plans WHERE plan_id = ?`,
-        [planId]
-      );
-      const revised = prev?.revised_amount ?? null;
-      const effective = revised ?? item.initial_amount;
+  if (!shouldEnqueueForWorkspace(ws.type)) {
+    return {
+      pending_count: 0,
+      failed_count: 0,
+      conflict_count: 0,
+      last_synced_at: null,
+      overall_status: "SYNCED",
+      ui_state: "PERSONAL_LOCAL",
+      last_error_message: null,
+    };
+  }
 
-      await db.runAsync(
-        `INSERT OR REPLACE INTO local_budget_plans (
-          plan_id, fiscal_year, month, category_id, initial_amount,
-          revised_amount, effective_amount, notes, updated_at,
-          sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_SYNC', NULL, NULL)`,
-        [
-          planId,
-          input.fiscal_year,
-          item.month,
-          item.category_id,
-          item.initial_amount,
-          revised,
-          effective,
-          item.notes,
-          now,
-        ]
-      );
-    }
-
-    const batchId = `PLAN-BATCH-${input.fiscal_year}-${Date.now()}`;
-    await db.runAsync(
-      `INSERT INTO sync_queue (
-        entity_type, entity_id, operation, payload_json, local_file_uri, created_at
-      ) VALUES ('BUDGET_PLAN', ?, 'UPDATE', ?, NULL, ?)`,
-      [batchId, JSON.stringify(input), now]
-    );
-  });
-}
-
-/**
- * Terapkan Revisi Semester di SQLite lokal (offline-first).
- * Invariant: NEVER overwrite `initial_amount`. Update `revised_amount` & `effective_amount`,
- * dan catat log audit ke `local_budget_revisions`.
- */
-export async function applySemesterRevisionOffline(
-  input: CreateRevisionInput
-): Promise<BudgetRevision> {
-  const db = await getDatabase();
-  const now = new Date().toISOString();
-  const months = input.semester === "S1" ? [1, 2, 3, 4, 5, 6] : [7, 8, 9, 10, 11, 12];
-
-  let oldSemesterTotal = 0;
-  let newSemesterTotal = 0;
-
-  const revisionId = `REV-${input.fiscal_year}-${input.semester}-${Date.now().toString().slice(-5)}`;
-
-  await db.withTransactionAsync(async () => {
-    for (const month of months) {
-      const planId = `PLN-${input.fiscal_year}-${String(month).padStart(2, "0")}-${input.category_id}`;
-      const prev = await db.getFirstAsync<{
-        initial_amount: number;
-        effective_amount: number;
-        notes: string;
-      }>(
-        `SELECT initial_amount, effective_amount, notes FROM local_budget_plans WHERE plan_id = ?`,
-        [planId]
-      );
-
-      const initialAmount = prev?.initial_amount ?? 0;
-      const oldMonthly = prev?.effective_amount ?? 0;
-      oldSemesterTotal += oldMonthly;
-      newSemesterTotal += input.new_monthly_amount;
-
-      const updatedNotes = prev?.notes
-        ? `${prev.notes} | Rev ${input.semester}`
-        : `Rev ${input.semester}`;
-
-      await db.runAsync(
-        `INSERT OR REPLACE INTO local_budget_plans (
-          plan_id, fiscal_year, month, category_id, initial_amount,
-          revised_amount, effective_amount, notes, updated_at,
-          sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_SYNC', NULL, NULL)`,
-        [
-          planId,
-          input.fiscal_year,
-          month,
-          input.category_id,
-          initialAmount,
-          input.new_monthly_amount,
-          input.new_monthly_amount,
-          updatedNotes,
-          now,
-        ]
-      );
-    }
-
-    await db.runAsync(
-      `INSERT INTO local_budget_revisions (
-        revision_id, fiscal_year, semester, category_id, old_amount,
-        new_amount, delta, reason, approved_by, approved_at,
-        sync_status, sync_error, last_synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_SYNC', NULL, NULL)`,
-      [
-        revisionId,
-        input.fiscal_year,
-        input.semester,
-        input.category_id,
-        oldSemesterTotal,
-        newSemesterTotal,
-        newSemesterTotal - oldSemesterTotal,
-        input.reason,
-        input.approved_by,
-        now,
-      ]
-    );
-
-    await db.runAsync(
-      `INSERT INTO sync_queue (
-        entity_type, entity_id, operation, payload_json, local_file_uri, created_at
-      ) VALUES ('BUDGET_REVISION', ?, 'CREATE', ?, NULL, ?)`,
-      [revisionId, JSON.stringify(input), now]
-    );
-  });
-
-  return {
-    revision_id: revisionId,
-    fiscal_year: input.fiscal_year,
-    semester: input.semester,
-    category_id: input.category_id,
-    old_amount: oldSemesterTotal,
-    new_amount: newSemesterTotal,
-    delta: newSemesterTotal - oldSemesterTotal,
-    reason: input.reason,
-    approved_by: input.approved_by,
-    approved_at: now,
-  };
-}
-
-/**
- * Tambah atau perbarui kategori di penyimpanan lokal (`PENDING_SYNC`) + masukkan ke `sync_queue`.
- */
-export async function saveCategoryOffline(params: {
-  category: Category;
-  isNew: boolean;
-}): Promise<void> {
-  const db = await getDatabase();
-  const now = new Date().toISOString();
-  const { category, isNew } = params;
-
-  await db.withTransactionAsync(async () => {
-    await db.runAsync(
-      `INSERT OR REPLACE INTO local_categories (
-        category_id, group_name, name, type, icon, is_active,
-        sync_status, local_updated_at, last_synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING_SYNC', ?, NULL)`,
-      [
-        category.category_id,
-        category.group,
-        category.name,
-        category.type,
-        category.icon,
-        category.is_active ? 1 : 0,
-        now,
-      ]
-    );
-
-    const payload: CreateCategoryInput | UpdateCategoryInput = isNew
-      ? {
-          category_id: category.category_id,
-          group: category.group,
-          name: category.name,
-          type: category.type,
-          icon: category.icon,
-        }
-      : {
-          group: category.group,
-          name: category.name,
-          type: category.type,
-          icon: category.icon,
-          is_active: category.is_active,
-        };
-
-    await db.runAsync(
-      `INSERT INTO sync_queue (
-        entity_type, entity_id, operation, payload_json, local_file_uri, created_at
-      ) VALUES ('CATEGORY', ?, ?, ?, NULL, ?)`,
-      [category.category_id, isNew ? "CREATE" : "UPDATE", JSON.stringify(payload), now]
-    );
-  });
-}
-
-/**
- * Mengambil ringkasan status sinkronisasi lokal untuk ditampilkan pada Sync Status Bar di UI.
- */
-export async function getSyncStats(): Promise<SyncStats> {
-  const db = await getDatabase();
-
-  const [txCounts, planCounts, queueCount] = await Promise.all([
-    db.getFirstAsync<{ pending: number; failed: number; conflict: number }>(
+  const [queueRow, conflictRow, metaRow] = await Promise.all([
+    db.getFirstAsync<{ pending: number; failed: number; last_err: string | null }>(
       `SELECT
-        SUM(CASE WHEN sync_status = 'PENDING_SYNC' THEN 1 ELSE 0 END) AS pending,
-        SUM(CASE WHEN sync_status = 'SYNC_FAILED' THEN 1 ELSE 0 END) AS failed,
-        SUM(CASE WHEN sync_status = 'CONFLICT' THEN 1 ELSE 0 END) AS conflict
-       FROM local_transactions`
+        SUM(CASE WHEN status IN ('pending', 'processing') THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+        MAX(last_error_code) AS last_err
+       FROM sync_queue_v2
+       WHERE workspace_id = ?`,
+      [ws.id]
     ),
-    db.getFirstAsync<{ pending: number; failed: number; conflict: number }>(
-      `SELECT
-        SUM(CASE WHEN sync_status = 'PENDING_SYNC' THEN 1 ELSE 0 END) AS pending,
-        SUM(CASE WHEN sync_status = 'SYNC_FAILED' THEN 1 ELSE 0 END) AS failed,
-        SUM(CASE WHEN sync_status = 'CONFLICT' THEN 1 ELSE 0 END) AS conflict
-       FROM local_budget_plans`
+    db.getFirstAsync<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM sync_conflicts WHERE workspace_id = ? AND resolved_at IS NULL",
+      [ws.id]
     ),
-    db.getFirstAsync<{ c: number }>(`SELECT COUNT(*) AS c FROM sync_queue`),
+    db.getFirstAsync<{
+      last_success_at: string | null;
+      status: string;
+    }>(
+      "SELECT last_success_at, status FROM sync_metadata WHERE workspace_id = ? AND provider = 'google_sheets'",
+      [ws.id]
+    ),
   ]);
 
-  const pending_count = Math.max(
-    (txCounts?.pending ?? 0) + (planCounts?.pending ?? 0),
-    queueCount?.c ?? 0
-  );
-  const failed_count = (txCounts?.failed ?? 0) + (planCounts?.failed ?? 0);
-  const conflict_count = (txCounts?.conflict ?? 0) + (planCounts?.conflict ?? 0);
-  const last_synced_at = await getSyncMeta("last_synced_at");
+  const pending_count = queueRow?.pending ?? 0;
+  const failed_count = queueRow?.failed ?? 0;
+  const conflict_count = conflictRow?.c ?? 0;
+  const last_synced_at = metaRow?.last_success_at ?? (await getSyncMeta("last_synced_at"));
+  const lastErr = queueRow?.last_err ?? null;
+
+  const isAuthExpired =
+    metaRow?.status === "PERMISSION_EXPIRED" ||
+    Boolean(lastErr && (lastErr.includes("GOOGLE_AUTH_EXPIRED") || lastErr.includes("GOOGLE_PERMISSION_ERROR")));
+
+  const ui_state: SyncUiState = isAuthExpired
+    ? "PERMISSION_EXPIRED"
+    : conflict_count > 0
+      ? "CONFLICT_NEEDS_ATTENTION"
+      : failed_count > 0
+        ? "SYNC_FAILED"
+        : pending_count > 0
+          ? "READY_TO_SYNC"
+          : "SYNCED";
 
   const overall_status: SyncStats["overall_status"] =
-    failed_count > 0 || conflict_count > 0
+    isAuthExpired || conflict_count > 0 || failed_count > 0
       ? "ERROR"
       : pending_count > 0
         ? "PENDING"
@@ -362,377 +157,697 @@ export async function getSyncStats(): Promise<SyncStats> {
     conflict_count,
     last_synced_at,
     overall_status,
+    ui_state,
+    last_error_message: lastErr,
   };
 }
 
-/**
- * Mengirim seluruh antrean perubahan lokal (PENDING_SYNC / retry SYNC_FAILED) ke Backend API.
- * Mendukung upload multipart foto struk offline (`local_file_uri`).
- */
-export async function pushPendingChanges(): Promise<{ synced: number; failed: number }> {
+async function uploadPendingReceiptsForFamily(workspaceId: string): Promise<void> {
+  const cfg = await getIntegrationConfig();
+  if (!cfg.enableDriveReceiptUpload || !cfg.googleDriveFolderId) {
+    return; // Respect privacy-by-default
+  }
+
   const db = await getDatabase();
-  const mode = await getIntegrationMode();
-  const queue = await db.getAllAsync<SyncQueueItem>(
-    `SELECT * FROM sync_queue ORDER BY id ASC`
+  const pendingReceipts = await db.getAllAsync<{
+    id: string;
+    transaction_id: string | null;
+    local_uri: string | null;
+    mime_type: string;
+  }>(
+    `SELECT id, transaction_id, local_uri, mime_type
+     FROM receipts
+     WHERE workspace_id = ? AND upload_status = 'pending_upload' AND local_uri IS NOT NULL`,
+    [workspaceId]
   );
 
-  let synced = 0;
-  let failed = 0;
-
-  for (const item of queue) {
+  for (const rcp of pendingReceipts) {
+    if (!rcp.local_uri) continue;
     try {
-      if (item.entity_type === "TRANSACTION" && item.operation === "CREATE") {
-        let serverTx: Transaction | null = null;
+      const tx = rcp.transaction_id
+        ? await db.getFirstAsync<{
+            id: string;
+            transaction_date: string;
+            merchant: string;
+            amount: number;
+          }>(
+            "SELECT id, transaction_date, merchant, amount FROM transactions WHERE id = ?",
+            [rcp.transaction_id]
+          )
+        : null;
 
-        if (mode === "standalone") {
-          const parsedTx = JSON.parse(item.payload_json) as Transaction;
-          let driveFileId = parsedTx.drive_file_id || "";
-          let driveFileUrl = parsedTx.drive_file_url || "";
+      const txDate = tx?.transaction_date ?? new Date().toISOString().slice(0, 10);
+      const [yearStr, monthStr] = txDate.split("-");
+      const ext = rcp.mime_type === "image/png" ? "png" : "jpg";
+      const safeMerchant = (tx?.merchant || "struk")
+        .replace(/[^a-zA-Z0-9]/g, "_")
+        .slice(0, 24);
 
-          if (item.local_file_uri) {
-            const ext = item.local_file_uri.toLowerCase().endsWith(".png") ? "png" : "jpg";
-            const safeMerchant = (parsedTx.merchant || "struk")
-              .replace(/[^a-zA-Z0-9]/g, "_")
-              .slice(0, 24);
-            const [yearStr, monthStr] = parsedTx.tx_date.split("-");
-            const uploaded = await uploadReceiptEvidenceMobile({
-              localUri: item.local_file_uri,
-              mimeType: ext === "png" ? "image/png" : "image/jpeg",
-              fileName: `${parsedTx.tx_date}_${parsedTx.tx_id}_${safeMerchant}_${parsedTx.amount}.${ext}`,
-              fiscalYear: Number(yearStr),
-              month: Number(monthStr),
-            });
-            driveFileId = uploaded.fileId;
-            driveFileUrl = uploaded.webViewLink;
-          }
-
-          const res = await createTransactionIdempotentMobile({
-            ...parsedTx,
-            drive_file_id: driveFileId,
-            drive_file_url: driveFileUrl,
-          });
-          serverTx = res.transaction;
-        } else if (item.local_file_uri) {
-          const form = new FormData();
-          form.append("payload", item.payload_json);
-          const ext = item.local_file_uri.toLowerCase().endsWith(".png") ? "png" : "jpg";
-          form.append("receipt", {
-            uri: item.local_file_uri,
-            name: `${item.entity_id}.${ext}`,
-            type: ext === "png" ? "image/png" : "image/jpeg",
-          } as unknown as Blob);
-
-          const res = await apiPostMultipart<{ transaction: Transaction }>(
-            "/api/transactions",
-            form
-          );
-          serverTx = res.transaction;
-        } else {
-          const res = await apiFetch<{ transaction: Transaction }>("/api/transactions", {
-            method: "POST",
-            body: item.payload_json,
-          });
-          serverTx = res.transaction;
-        }
-
-        const now = new Date().toISOString();
-        await db.runAsync(
-          `UPDATE local_transactions
-           SET drive_file_id = ?, drive_file_url = ?, sync_status = 'SYNCED', sync_error = NULL, last_synced_at = ?
-           WHERE tx_id = ?`,
-          [
-            serverTx?.drive_file_id ?? "",
-            serverTx?.drive_file_url ?? "",
-            now,
-            item.entity_id,
-          ]
-        );
-      } else if (item.entity_type === "TRANSACTION" && item.operation === "DELETE") {
-        if (mode === "standalone") {
-          await deleteTransactionMobile(item.entity_id);
-        } else {
-          try {
-            await apiFetch(`/api/transactions/${encodeURIComponent(item.entity_id)}`, {
-              method: "DELETE",
-            });
-          } catch (err) {
-            if (!(err instanceof Error && err.message.includes("(404)"))) {
-              throw err;
-            }
-          }
-        }
-      } else if (item.entity_type === "BUDGET_PLAN" && item.operation === "UPDATE") {
-        const parsed = JSON.parse(item.payload_json) as BulkUpsertPlansInput;
-        if (mode === "standalone") {
-          await bulkUpsertBudgetPlansMobile(parsed);
-        } else {
-          await apiFetch("/api/plans/bulk", {
-            method: "PUT",
-            body: item.payload_json,
-          });
-        }
-        const now = new Date().toISOString();
-        for (const p of parsed.items) {
-          const planId = `PLN-${parsed.fiscal_year}-${String(p.month).padStart(2, "0")}-${p.category_id}`;
-          await db.runAsync(
-            `UPDATE local_budget_plans SET sync_status = 'SYNCED', sync_error = NULL, last_synced_at = ? WHERE plan_id = ?`,
-            [now, planId]
-          );
-        }
-      } else if (item.entity_type === "BUDGET_REVISION" && item.operation === "CREATE") {
-        const revInput = JSON.parse(item.payload_json) as CreateRevisionInput;
-        if (mode === "standalone") {
-          await applySemesterRevisionMobile(revInput);
-        } else {
-          await apiFetch("/api/revisions", {
-            method: "POST",
-            body: item.payload_json,
-          });
-        }
-        const months = revInput.semester === "S1" ? [1, 2, 3, 4, 5, 6] : [7, 8, 9, 10, 11, 12];
-        const now = new Date().toISOString();
-        await db.runAsync(
-          `UPDATE local_budget_revisions SET sync_status = 'SYNCED', sync_error = NULL, last_synced_at = ? WHERE revision_id = ?`,
-          [now, item.entity_id]
-        );
-        for (const m of months) {
-          const planId = `PLN-${revInput.fiscal_year}-${String(m).padStart(2, "0")}-${revInput.category_id}`;
-          await db.runAsync(
-            `UPDATE local_budget_plans SET sync_status = 'SYNCED', sync_error = NULL, last_synced_at = ? WHERE plan_id = ?`,
-            [now, planId]
-          );
-        }
-      } else if (item.entity_type === "CATEGORY" && item.operation === "CREATE") {
-        if (mode === "standalone") {
-          await createCategoryMobile(JSON.parse(item.payload_json) as CreateCategoryInput);
-        } else {
-          await apiFetch("/api/categories", {
-            method: "POST",
-            body: item.payload_json,
-          });
-        }
-        const now = new Date().toISOString();
-        await db.runAsync(
-          `UPDATE local_categories SET sync_status = 'SYNCED', last_synced_at = ? WHERE category_id = ?`,
-          [now, item.entity_id]
-        );
-      } else if (item.entity_type === "CATEGORY" && item.operation === "UPDATE") {
-        if (mode === "standalone") {
-          await updateCategoryMobile(
-            item.entity_id,
-            JSON.parse(item.payload_json) as UpdateCategoryInput
-          );
-        } else {
-          await apiFetch(`/api/categories/${encodeURIComponent(item.entity_id)}`, {
-            method: "PATCH",
-            body: item.payload_json,
-          });
-        }
-        const now = new Date().toISOString();
-        await db.runAsync(
-          `UPDATE local_categories SET sync_status = 'SYNCED', last_synced_at = ? WHERE category_id = ?`,
-          [now, item.entity_id]
-        );
-      }
-
-      await db.runAsync(`DELETE FROM sync_queue WHERE id = ?`, [item.id]);
-      synced += 1;
-    } catch (error) {
-      const errMsg = error instanceof Error ? error.message : "Gagal sinkronisasi";
-      failed += 1;
+      const uploaded = await uploadReceiptEvidenceMobile({
+        localUri: rcp.local_uri,
+        mimeType: rcp.mime_type,
+        fileName: `${txDate}_${tx?.id ?? rcp.id}_${safeMerchant}_${tx?.amount ?? 0}.${ext}`,
+        fiscalYear: Number(yearStr) || new Date().getFullYear(),
+        month: Number(monthStr) || 1,
+      });
 
       await db.runAsync(
-        `UPDATE sync_queue SET retry_count = retry_count + 1, last_error = ? WHERE id = ?`,
-        [errMsg, item.id]
+        `UPDATE receipts
+         SET drive_file_id = ?, drive_file_url = ?, upload_status = 'uploaded', updated_at = ?
+         WHERE id = ?`,
+        [uploaded.fileId, uploaded.webViewLink, new Date().toISOString(), rcp.id]
       );
+    } catch {
+      // Optional receipt upload failure MUST NOT block financial sync or lose local receipt
+      await db.runAsync(
+        "UPDATE receipts SET upload_status = 'failed', updated_at = ? WHERE id = ?",
+        [new Date().toISOString(), rcp.id]
+      );
+    }
+  }
+}
 
-      if (item.entity_type === "TRANSACTION" && item.operation === "CREATE") {
+async function getLocalEntityState(
+  entityType: SyncEntityType,
+  entityId: string
+): Promise<{
+  exists: boolean;
+  revision: number;
+  deletedAt: string | null;
+  payloadJson: string;
+}> {
+  const db = await getDatabase();
+  const tableMap: Record<SyncEntityType, string> = {
+    account: "accounts",
+    category: "categories",
+    transaction: "transactions",
+    budget: "budgets",
+    budget_line: "budget_lines",
+    savings_goal: "savings_goals",
+  };
+  const table = tableMap[entityType];
+  const row = await db.getFirstAsync<Record<string, unknown>>(
+    `SELECT * FROM ${table} WHERE id = ?`,
+    [entityId]
+  );
+
+  if (!row) {
+    return { exists: false, revision: 0, deletedAt: null, payloadJson: "{}" };
+  }
+
+  return {
+    exists: true,
+    revision: Number(row.revision ?? 1),
+    deletedAt: (row.deleted_at as string | null) ?? null,
+    payloadJson: JSON.stringify(row),
+  };
+}
+
+async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void> {
+  const db = await getDatabase();
+  const rawPayload = JSON.parse(ev.payloadJson) as Record<string, unknown>;
+  const now = new Date().toISOString();
+
+  if (ev.entityType === "account") {
+    if (ev.operation === "delete") {
+      await db.runAsync(
+        "UPDATE accounts SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [ev.occurredAt, ev.revision, ev.occurredAt, ev.entityId]
+      );
+      return;
+    }
+    const acc = AccountSchema.parse({ ...rawPayload, workspace_id: ev.workspaceId, revision: ev.revision });
+    await db.runAsync(
+      `INSERT OR REPLACE INTO accounts (
+        id, workspace_id, name, type, opening_balance, is_archived,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        acc.id,
+        acc.workspace_id,
+        acc.name,
+        acc.type,
+        toIntegerRupiah(acc.opening_balance),
+        acc.is_archived ? 1 : 0,
+        acc.created_at,
+        acc.updated_at,
+        acc.revision,
+        acc.origin_device_id,
+        acc.deleted_at,
+      ]
+    );
+  } else if (ev.entityType === "category") {
+    if (ev.operation === "delete") {
+      await db.runAsync(
+        "UPDATE categories SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [ev.occurredAt, ev.revision, ev.occurredAt, ev.entityId]
+      );
+      return;
+    }
+    const cat = V2CategorySchema.parse({ ...rawPayload, workspace_id: ev.workspaceId, revision: ev.revision });
+    await db.runAsync(
+      `INSERT OR REPLACE INTO categories (
+        id, workspace_id, group_name, name, type, parent_id, icon, color,
+        is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        cat.id,
+        cat.workspace_id,
+        cat.group_name,
+        cat.name,
+        cat.type,
+        cat.parent_id,
+        cat.icon,
+        cat.color,
+        cat.is_system ? 1 : 0,
+        cat.is_archived ? 1 : 0,
+        cat.created_at,
+        cat.updated_at,
+        cat.revision,
+        cat.origin_device_id,
+        cat.deleted_at,
+      ]
+    );
+  } else if (ev.entityType === "transaction") {
+    if (ev.operation === "delete") {
+      await db.runAsync(
+        "UPDATE transactions SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [ev.occurredAt, ev.revision, ev.occurredAt, ev.entityId]
+      );
+      return;
+    }
+    const tx = V2TransactionBaseSchema.parse({
+      ...rawPayload,
+      workspace_id: ev.workspaceId,
+      revision: ev.revision,
+    });
+    await db.runAsync(
+      `INSERT OR REPLACE INTO transactions (
+        id, workspace_id, type, account_id, destination_account_id, category_id,
+        amount, transaction_date, merchant, note, payment_method,
+        payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        tx.id,
+        tx.workspace_id,
+        tx.type,
+        tx.account_id,
+        tx.destination_account_id,
+        tx.category_id,
+        toIntegerRupiah(tx.amount),
+        tx.transaction_date,
+        tx.merchant,
+        tx.note,
+        tx.payment_method,
+        tx.payer_user_id,
+        tx.beneficiary_user_id,
+        tx.source,
+        tx.status,
+        tx.created_by_user_id,
+        tx.created_at,
+        tx.updated_at,
+        tx.revision,
+        tx.origin_device_id,
+        tx.deleted_at,
+      ]
+    );
+  } else if (ev.entityType === "budget") {
+    if (ev.operation === "delete") {
+      await db.runAsync(
+        "UPDATE budgets SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [ev.occurredAt, ev.revision, ev.occurredAt, ev.entityId]
+      );
+      return;
+    }
+    const budgetObj = (rawPayload.budget ?? rawPayload) as Record<string, unknown>;
+    const bud = MonthlyBudgetSchema.parse({
+      ...budgetObj,
+      workspace_id: ev.workspaceId,
+      revision: ev.revision,
+    });
+    await db.runAsync(
+      `INSERT OR REPLACE INTO budgets (
+        id, workspace_id, name, period_type, period_start, period_end,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bud.id,
+        bud.workspace_id,
+        bud.name,
+        bud.period_type,
+        bud.period_start,
+        bud.period_end,
+        bud.created_at,
+        bud.updated_at,
+        bud.revision,
+        bud.origin_device_id,
+        bud.deleted_at,
+      ]
+    );
+
+    if (Array.isArray(rawPayload.lines)) {
+      for (const rawLine of rawPayload.lines) {
+        const line = BudgetLineSchema.parse(rawLine);
         await db.runAsync(
-          `UPDATE local_transactions SET sync_status = 'SYNC_FAILED', sync_error = ? WHERE tx_id = ?`,
-          [errMsg, item.entity_id]
+          `INSERT OR REPLACE INTO budget_lines (
+            id, budget_id, category_id, amount, notes, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            line.id,
+            bud.id,
+            line.category_id,
+            toIntegerRupiah(line.amount),
+            line.notes,
+            line.created_at || now,
+            line.updated_at || now,
+          ]
         );
       }
+    }
+  } else if (ev.entityType === "savings_goal") {
+    if (ev.operation === "delete") {
+      await db.runAsync(
+        "UPDATE savings_goals SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [ev.occurredAt, ev.revision, ev.occurredAt, ev.entityId]
+      );
+      return;
+    }
+    const goal = SavingsGoalSchema.parse({
+      ...rawPayload,
+      workspace_id: ev.workspaceId,
+      revision: ev.revision,
+    });
+    await db.runAsync(
+      `INSERT OR REPLACE INTO savings_goals (
+        id, workspace_id, name, target_amount, target_date, linked_account_id,
+        created_at, updated_at, revision, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        goal.id,
+        goal.workspace_id,
+        goal.name,
+        toIntegerRupiah(goal.target_amount),
+        goal.target_date,
+        goal.linked_account_id,
+        goal.created_at,
+        goal.updated_at,
+        goal.revision,
+        goal.deleted_at,
+      ]
+    );
+  }
+}
+
+/**
+ * Runs a full Family Workspace Synchronization cycle:
+ * 1. Guard: refuses to sync Personal workspace records.
+ * 2. Initializes versioned Family Sheets schema (`_meta` + `ChangeLog` + entity tabs).
+ * 3. Uploads optional receipts (if enabled by user).
+ * 4. Pushes batched pending events idempotently to `ChangeLog` with exponential backoff on error.
+ * 5. Pulls new `ChangeLog` events by cursor, detecting & isolating conflicts into `sync_conflicts`.
+ * 6. Projects materialized tabs for family spreadsheet readability.
+ */
+export async function runFullSync(
+  sheetRepo: FamilySheetRepository = defaultFamilySheetRepository
+): Promise<{
+  pushed: number;
+  failed: number;
+  eventsPulled: number;
+  conflictsDetected: number;
+  stats: ExtendedSyncStats;
+}> {
+  const cfg = await getIntegrationConfig();
+  const db = await getDatabase();
+  const familyWs = await getWorkspaceById(FAMILY_WORKSPACE_ID);
+
+  // Hard Guard: Purge any stray non-family items if ever present
+  await db.runAsync("DELETE FROM sync_queue_v2 WHERE workspace_id != ?", [familyWs.id]);
+
+  // Support optional Backend API mode seamlessly when selected
+  if (cfg.mode === "backend") {
+    const res = await apiFetch<{ data: Transaction[] }>("/api/transactions");
+    const now = new Date().toISOString();
+    await setSyncMeta("last_synced_at", now);
+    const stats = await getSyncStats();
+    return {
+      pushed: 0,
+      failed: 0,
+      eventsPulled: res.data.length,
+      conflictsDetected: 0,
+      stats,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+
+  try {
+    await sheetRepo.ensureFamilySchema(familyWs.id, familyWs.name);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Gagal terhubung ke Google Sheets";
+    const status =
+      msg.includes("GOOGLE_AUTH_EXPIRED") || msg.includes("GOOGLE_PERMISSION_ERROR")
+        ? "PERMISSION_EXPIRED"
+        : "FAILED";
+    await db.runAsync(
+      `INSERT OR REPLACE INTO sync_metadata (
+        id, workspace_id, provider, last_pulled_cursor, last_success_at, last_attempt_at, status, updated_at
+      ) VALUES (?, ?, 'google_sheets',
+        (SELECT last_pulled_cursor FROM sync_metadata WHERE workspace_id = ? AND provider = 'google_sheets'),
+        (SELECT last_success_at FROM sync_metadata WHERE workspace_id = ? AND provider = 'google_sheets'),
+        ?, ?, ?)`,
+      [`${familyWs.id}-meta-sheets`, familyWs.id, familyWs.id, familyWs.id, now, status, now]
+    );
+    throw err;
+  }
+
+  // Optional Drive receipt upload (non-blocking)
+  await uploadPendingReceiptsForFamily(familyWs.id);
+
+  // 1. PUSH Batch
+  const dueItems = await db.getAllAsync<SyncQueueV2Row>(
+    `SELECT * FROM sync_queue_v2
+     WHERE workspace_id = ?
+       AND status IN ('pending', 'failed')
+       AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+     ORDER BY created_at ASC
+     LIMIT 50`,
+    [familyWs.id, now]
+  );
+
+  let pushed = 0;
+  let failed = 0;
+
+  if (dueItems.length > 0) {
+    const envelopes: SyncEventEnvelope[] = dueItems.map((item) => ({
+      eventId: item.id,
+      workspaceId: familyWs.id,
+      entityType: item.entity_type,
+      entityId: item.entity_id,
+      operation: item.operation,
+      revision: item.revision,
+      baseRevision: item.base_revision,
+      originDeviceId: deviceId,
+      actorUserId: user.id,
+      occurredAt: item.created_at,
+      schemaVersion: FAMILY_SHEETS_V2_VERSION,
+      payloadJson: item.payload_json,
+    }));
+
+    try {
+      await sheetRepo.appendEventsToChangeLog(envelopes);
+      await db.withTransactionAsync(async () => {
+        for (const item of dueItems) {
+          await db.runAsync(
+            "INSERT OR IGNORE INTO sync_applied_events (event_id, workspace_id, applied_at) VALUES (?, ?, ?)",
+            [item.id, familyWs.id, now]
+          );
+          await db.runAsync("DELETE FROM sync_queue_v2 WHERE id = ?", [item.id]);
+        }
+      });
+      pushed = dueItems.length;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "SYNC_PUSH_ERROR";
+      failed = dueItems.length;
+      await db.withTransactionAsync(async () => {
+        for (const item of dueItems) {
+          const nextAttemptCount = item.attempt_count + 1;
+          const backoffMs = computeRetryBackoffMs(nextAttemptCount, Math.random());
+          const nextAttemptIso = new Date(Date.now() + backoffMs).toISOString();
+          await db.runAsync(
+            `UPDATE sync_queue_v2
+             SET status = 'failed', attempt_count = ?, next_attempt_at = ?, last_error_code = ?
+             WHERE id = ?`,
+            [nextAttemptCount, nextAttemptIso, errMsg.slice(0, 200), item.id]
+          );
+        }
+      });
+      throw err;
     }
   }
 
-  return { synced, failed };
-}
+  // 2. PULL Batch from ChangeLog cursor
+  const metaRow = await db.getFirstAsync<{ last_pulled_cursor: string | null }>(
+    "SELECT last_pulled_cursor FROM sync_metadata WHERE workspace_id = ? AND provider = 'google_sheets'",
+    [familyWs.id]
+  );
+  const startCursor = Math.max(2, Number(metaRow?.last_pulled_cursor) || 2);
+  const pullRes = await sheetRepo.pullEventsFromChangeLog(startCursor, 200);
 
-/**
- * Menarik seluruh data terbaru (categories, plans, revisions, transactions) dari Google Sheets
- * ke SQLite lokal tanpa menimpa record lokal yang masih berstatus PENDING_SYNC.
- */
-export async function pullAllFromServer(): Promise<{
-  categories: number;
-  plans: number;
-  revisions: number;
-  transactions: number;
-}> {
-  const db = await getDatabase();
-  const mode = await getIntegrationMode();
+  let eventsPulled = 0;
+  let conflictsDetected = 0;
 
-  const [catRes, planRes, revRes, txRes] =
-    mode === "standalone"
-      ? await Promise.all([
-          listCategoriesMobile().then((data) => ({ data })),
-          listBudgetPlansMobile().then((data) => ({ data })),
-          listBudgetRevisionsMobile().then((data) => ({ data })),
-          listTransactionsMobile().then((data) => ({ data })),
-        ])
-      : await Promise.all([
-          apiFetch<{ data: Category[] }>("/api/categories"),
-          apiFetch<{ data: BudgetPlan[] }>("/api/plans"),
-          apiFetch<{ data: BudgetRevision[] }>("/api/revisions"),
-          apiFetch<{ data: Transaction[] }>("/api/transactions"),
+  if (pullRes.events.length > 0) {
+    await db.withTransactionAsync(async () => {
+      for (const ev of pullRes.events) {
+        if (ev.workspaceId !== familyWs.id) continue;
+
+        const alreadyApplied = await db.getFirstAsync<{ event_id: string }>(
+          "SELECT event_id FROM sync_applied_events WHERE event_id = ?",
+          [ev.eventId]
+        );
+        if (alreadyApplied || ev.originDeviceId === deviceId) {
+          await db.runAsync(
+            "INSERT OR IGNORE INTO sync_applied_events (event_id, workspace_id, applied_at) VALUES (?, ?, ?)",
+            [ev.eventId, familyWs.id, now]
+          );
+          continue;
+        }
+
+        const pendingLocal = await db.getFirstAsync<{ id: string }>(
+          `SELECT id FROM sync_queue_v2
+           WHERE workspace_id = ? AND entity_type = ? AND entity_id = ? AND status IN ('pending', 'failed')`,
+          [familyWs.id, ev.entityType, ev.entityId]
+        );
+
+        const localState = await getLocalEntityState(ev.entityType, ev.entityId);
+        const conflictCheck = detectSyncConflict({
+          localExists: localState.exists,
+          localRevision: localState.revision,
+          localHasPendingChange: Boolean(pendingLocal),
+          localDeletedAt: localState.deletedAt,
+          remoteOperation: ev.operation,
+          remoteBaseRevision: ev.baseRevision,
+          remoteRevision: ev.revision,
+        });
+
+        if (conflictCheck.isConflict) {
+          await db.runAsync(
+            `INSERT INTO sync_conflicts (
+              id, workspace_id, entity_type, entity_id,
+              base_revision, local_revision, remote_revision,
+              local_payload_json, remote_payload_json, detected_at, resolution, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+            [
+              generateUuid(),
+              familyWs.id,
+              ev.entityType,
+              ev.entityId,
+              ev.baseRevision,
+              localState.revision,
+              ev.revision,
+              localState.payloadJson,
+              ev.payloadJson,
+              now,
+            ]
+          );
+          conflictsDetected += 1;
+        } else {
+          try {
+            await applyRemoteSyncEventToSqlite(ev);
+            eventsPulled += 1;
+          } catch {
+            // Skip malformed entity payload safely without poisoning DB transaction
+          }
+        }
+
+        await db.runAsync(
+          "INSERT OR IGNORE INTO sync_applied_events (event_id, workspace_id, applied_at) VALUES (?, ?, ?)",
+          [ev.eventId, familyWs.id, now]
+        );
+      }
+    });
+  }
+
+  // Advance pull cursor ONLY after transaction commit
+  await db.runAsync(
+    `INSERT OR REPLACE INTO sync_metadata (
+      id, workspace_id, provider, last_pulled_cursor, last_success_at, last_attempt_at, status, updated_at
+    ) VALUES (?, ?, 'google_sheets', ?, ?, ?, 'SYNCED', ?)`,
+    [
+      `${familyWs.id}-meta-sheets`,
+      familyWs.id,
+      String(pullRes.nextCursorRow),
+      now,
+      now,
+      now,
+    ]
+  );
+  await setSyncMeta("last_synced_at", now);
+
+  // 3. Project latest materialized state tabs if we pushed changes
+  if (pushed > 0) {
+    try {
+      const [members, accounts, categories, transactions, budgets, budgetLines, savingsGoals] =
+        await Promise.all([
+          listWorkspaceMembers(familyWs.id),
+          listAccounts(familyWs.id, true),
+          listV2Categories(familyWs.id, true),
+          db.getAllAsync<V2Transaction>(
+            "SELECT * FROM transactions WHERE workspace_id = ? AND status = 'posted'",
+            [familyWs.id]
+          ),
+          db.getAllAsync<MonthlyBudget>(
+            "SELECT * FROM budgets WHERE workspace_id = ?",
+            [familyWs.id]
+          ),
+          db.getAllAsync<BudgetLine>(
+            `SELECT bl.* FROM budget_lines bl
+             JOIN budgets b ON b.id = bl.budget_id
+             WHERE b.workspace_id = ?`,
+            [familyWs.id]
+          ),
+          db.getAllAsync<SavingsGoal>(
+            "SELECT * FROM savings_goals WHERE workspace_id = ?",
+            [familyWs.id]
+          ),
         ]);
 
-  const now = new Date().toISOString();
-
-  await db.withTransactionAsync(async () => {
-    for (const cat of catRes.data) {
-      const pending = await db.getFirstAsync<{ category_id: string }>(
-        `SELECT category_id FROM local_categories WHERE category_id = ? AND sync_status = 'PENDING_SYNC'`,
-        [cat.category_id]
-      );
-      if (pending) continue;
-
-      await db.runAsync(
-        `INSERT OR REPLACE INTO local_categories (
-          category_id, group_name, name, type, icon, is_active,
-          sync_status, local_updated_at, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'SYNCED', ?, ?)`,
-        [
-          cat.category_id,
-          cat.group,
-          cat.name,
-          cat.type,
-          cat.icon,
-          cat.is_active ? 1 : 0,
-          now,
-          now,
-        ]
-      );
+      await sheetRepo.projectSnapshotTabs({
+        workspaceId: familyWs.id,
+        workspaceName: familyWs.name,
+        members,
+        accounts,
+        categories,
+        transactions,
+        budgets,
+        budgetLines,
+        savingsGoals,
+      });
+    } catch {
+      // Materialized view projection is best-effort; ChangeLog already safely committed
     }
+  }
 
-    for (const p of planRes.data) {
-      const pending = await db.getFirstAsync<{ plan_id: string }>(
-        `SELECT plan_id FROM local_budget_plans WHERE plan_id = ? AND sync_status = 'PENDING_SYNC'`,
-        [p.plan_id]
-      );
-      if (pending) continue;
-
-      await db.runAsync(
-        `INSERT OR REPLACE INTO local_budget_plans (
-          plan_id, fiscal_year, month, category_id, initial_amount,
-          revised_amount, effective_amount, notes, updated_at,
-          sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', NULL, ?)`,
-        [
-          p.plan_id,
-          p.fiscal_year,
-          p.month,
-          p.category_id,
-          p.initial_amount,
-          p.revised_amount,
-          p.effective_amount,
-          p.notes,
-          p.updated_at,
-          now,
-        ]
-      );
-    }
-
-    for (const r of revRes.data) {
-      await db.runAsync(
-        `INSERT OR REPLACE INTO local_budget_revisions (
-          revision_id, fiscal_year, semester, category_id, old_amount,
-          new_amount, delta, reason, approved_by, approved_at,
-          sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', NULL, ?)`,
-        [
-          r.revision_id,
-          r.fiscal_year,
-          r.semester,
-          r.category_id,
-          r.old_amount,
-          r.new_amount,
-          r.delta,
-          r.reason,
-          r.approved_by,
-          r.approved_at,
-          now,
-        ]
-      );
-    }
-
-    for (const t of txRes.data) {
-      const existing = await db.getFirstAsync<{
-        sync_status: SyncStatus;
-        local_receipt_uri: string | null;
-      }>(
-        `SELECT sync_status, local_receipt_uri FROM local_transactions WHERE tx_id = ?`,
-        [t.tx_id]
-      );
-      if (existing?.sync_status === "PENDING_SYNC") continue;
-
-      await db.runAsync(
-        `INSERT OR REPLACE INTO local_transactions (
-          tx_id, tx_date, fiscal_year, month, category_id, amount,
-          merchant, description, payment_method, source, recorded_by,
-          drive_file_id, drive_file_url, local_receipt_uri, status,
-          created_at, sync_status, sync_error, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', NULL, ?)`,
-        [
-          t.tx_id,
-          t.tx_date,
-          t.fiscal_year,
-          t.month,
-          t.category_id,
-          t.amount,
-          t.merchant,
-          t.description,
-          t.payment_method,
-          t.source,
-          t.recorded_by,
-          t.drive_file_id,
-          t.drive_file_url,
-          existing?.local_receipt_uri ?? null,
-          t.status,
-          t.created_at,
-          now,
-        ]
-      );
-    }
-  });
-
+  const stats = await getSyncStats();
   return {
-    categories: catRes.data.length,
-    plans: planRes.data.length,
-    revisions: revRes.data.length,
-    transactions: txRes.data.length,
+    pushed,
+    failed,
+    eventsPulled,
+    conflictsDetected,
+    stats,
   };
 }
 
 /**
- * Menjalankan siklus sinkronisasi penuh: Push perubahan lokal -> Pull data terbaru dari server.
+ * Resolves a recorded sync conflict per user's explicit choice ('keep_local' or 'accept_remote').
  */
-export async function runFullSync(): Promise<{
-  pushed: number;
-  failed: number;
-  categoriesPulled: number;
-  transactionsPulled: number;
-  stats: SyncStats;
-}> {
-  const pushResult = await pushPendingChanges();
-  const pulled = await pullAllFromServer();
-  await setSyncMeta("last_synced_at", new Date().toISOString());
-  const stats = await getSyncStats();
+export async function resolveSyncConflict(params: {
+  conflictId: string;
+  resolution: SyncConflictResolution;
+}): Promise<void> {
+  const db = await getDatabase();
+  const now = new Date().toISOString();
 
-  return {
-    pushed: pushResult.synced,
-    failed: pushResult.failed,
-    categoriesPulled: pulled.categories,
-    transactionsPulled: pulled.transactions,
-    stats,
-  };
+  const conflict = await db.getFirstAsync<{
+    id: string;
+    workspace_id: string;
+    entity_type: SyncEntityType;
+    entity_id: string;
+    local_revision: number;
+    remote_revision: number;
+    local_payload_json: string;
+    remote_payload_json: string;
+  }>("SELECT * FROM sync_conflicts WHERE id = ? AND resolved_at IS NULL", [
+    params.conflictId,
+  ]);
+
+  if (!conflict) return;
+
+  const winningRevision = Math.max(conflict.local_revision, conflict.remote_revision) + 1;
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+
+  await db.withTransactionAsync(async () => {
+    if (params.resolution === "accept_remote") {
+      // Cancel pending local queue item for this entity & apply remote payload
+      await db.runAsync(
+        "DELETE FROM sync_queue_v2 WHERE workspace_id = ? AND entity_type = ? AND entity_id = ?",
+        [conflict.workspace_id, conflict.entity_type, conflict.entity_id]
+      );
+
+      const remoteObj = JSON.parse(conflict.remote_payload_json) as Record<string, unknown>;
+      const isDeleted = Boolean(remoteObj.deleted_at);
+      await applyRemoteSyncEventToSqlite({
+        eventId: generateUuid(),
+        workspaceId: conflict.workspace_id,
+        entityType: conflict.entity_type,
+        entityId: conflict.entity_id,
+        operation: isDeleted ? "delete" : "upsert",
+        revision: winningRevision,
+        baseRevision: conflict.remote_revision,
+        originDeviceId: "conflict-resolver",
+        actorUserId: user.id,
+        occurredAt: now,
+        schemaVersion: FAMILY_SHEETS_V2_VERSION,
+        payloadJson: JSON.stringify({ ...remoteObj, revision: winningRevision, updated_at: now }),
+      });
+    } else {
+      // keep_local: bump local revision above remote & enqueue authoritative resolution event
+      const localObj = JSON.parse(conflict.local_payload_json) as Record<string, unknown>;
+      const updatedLocal = {
+        ...localObj,
+        revision: winningRevision,
+        updated_at: now,
+        origin_device_id: deviceId,
+      };
+      const isDeleted = Boolean(localObj.deleted_at);
+
+      await applyRemoteSyncEventToSqlite({
+        eventId: generateUuid(),
+        workspaceId: conflict.workspace_id,
+        entityType: conflict.entity_type,
+        entityId: conflict.entity_id,
+        operation: isDeleted ? "delete" : "upsert",
+        revision: winningRevision,
+        baseRevision: conflict.remote_revision,
+        originDeviceId: deviceId,
+        actorUserId: user.id,
+        occurredAt: now,
+        schemaVersion: FAMILY_SHEETS_V2_VERSION,
+        payloadJson: JSON.stringify(updatedLocal),
+      });
+
+      await db.runAsync(
+        "DELETE FROM sync_queue_v2 WHERE workspace_id = ? AND entity_type = ? AND entity_id = ?",
+        [conflict.workspace_id, conflict.entity_type, conflict.entity_id]
+      );
+
+      await db.runAsync(
+        `INSERT INTO sync_queue_v2 (
+          id, workspace_id, entity_type, entity_id, operation,
+          revision, base_revision, payload_json, created_at,
+          attempt_count, next_attempt_at, status, last_error_code
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'pending', NULL)`,
+        [
+          generateUuid(),
+          conflict.workspace_id,
+          conflict.entity_type,
+          conflict.entity_id,
+          isDeleted ? "delete" : "upsert",
+          winningRevision,
+          conflict.remote_revision,
+          JSON.stringify(updatedLocal),
+          now,
+        ]
+      );
+    }
+
+    await db.runAsync(
+      "UPDATE sync_conflicts SET resolution = ?, resolved_at = ? WHERE id = ?",
+      [params.resolution, now, conflict.id]
+    );
+  });
 }

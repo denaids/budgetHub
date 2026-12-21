@@ -1,20 +1,28 @@
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
-import { getSyncMeta, setSyncMeta } from "../db/database";
+import { deleteSyncMeta, getSyncMeta, setSyncMeta } from "../db/database";
+import { hashPinWithSalt, verifySaltedPinHash } from "./cryptoBackup";
 
 export type IntegrationMode = "standalone" | "backend";
+export type AppLanguage = "id" | "en";
 
 export interface IntegrationConfig {
   mode: IntegrationMode;
-  // Standalone Google OAuth & Resources
+  // Standalone Google OAuth & Resources (non-secret identifiers)
   googleClientId: string;
   googleSheetId: string;
   googleDriveFolderId: string;
   googleUserEmail: string;
+  googleUserSubject: string;
+  useFullDriveScope: boolean;
+  // Privacy & Backup Preferences
+  enableDriveReceiptUpload: boolean;
+  enableAutoBackup: boolean;
+  language: AppLanguage;
   // Standalone Gemini AI
   geminiApiKey: string;
   geminiModel: string;
-  // Backend API Mode
+  // Optional Backend API Mode
   backendApiUrl: string;
   backendApiSecret: string;
 }
@@ -25,6 +33,11 @@ const KEYS = {
   GOOGLE_SHEET_ID: "google_sheet_id",
   GOOGLE_DRIVE_FOLDER_ID: "google_drive_folder_id",
   GOOGLE_USER_EMAIL: "google_user_email",
+  GOOGLE_USER_SUBJECT: "google_user_subject",
+  USE_FULL_DRIVE_SCOPE: "google_use_full_drive_scope",
+  ENABLE_DRIVE_RECEIPT_UPLOAD: "enable_drive_receipt_upload",
+  ENABLE_AUTO_BACKUP: "enable_auto_backup",
+  APP_LANGUAGE: "app_language",
   GEMINI_MODEL: "gemini_model",
   BACKEND_API_URL: "backend_api_url",
 } as const;
@@ -35,35 +48,83 @@ const SECURE_KEYS = {
   GOOGLE_TOKEN_EXPIRES_AT: "bh_google_token_expires_at",
   GEMINI_API_KEY: "bh_gemini_api_key",
   BACKEND_API_SECRET: "bh_backend_api_secret",
+  APP_PIN_HASH: "bh_app_pin_hash",
 } as const;
+
+/**
+ * Ephemeral memory store ONLY for web preview where OS Keystore/Keychain does not exist.
+ * NEVER writes tokens, API keys, or PINs into SQLite `sync_meta`!
+ */
+const ephemeralWebSecrets = new Map<string, string>();
 
 async function setSecureItem(key: string, value: string): Promise<void> {
   if (Platform.OS === "web") {
-    await setSyncMeta(key, value);
+    if (!value) {
+      ephemeralWebSecrets.delete(key);
+    } else {
+      ephemeralWebSecrets.set(key, value);
+    }
     return;
   }
-  try {
-    if (!value) {
-      await SecureStore.deleteItemAsync(key);
-    } else {
-      await SecureStore.setItemAsync(key, value);
-    }
-  } catch {
-    await setSyncMeta(key, value);
+
+  if (!value) {
+    await SecureStore.deleteItemAsync(key);
+  } else {
+    await SecureStore.setItemAsync(key, value);
   }
 }
 
 async function getSecureItem(key: string): Promise<string> {
   if (Platform.OS === "web") {
-    return (await getSyncMeta(key)) ?? "";
+    return ephemeralWebSecrets.get(key) ?? "";
   }
-  try {
-    const val = await SecureStore.getItemAsync(key);
-    if (val !== null) return val;
-  } catch {
-    // Fallback to sync_meta
+  const val = await SecureStore.getItemAsync(key);
+  return val ?? "";
+}
+
+/**
+ * Purges any legacy plaintext secrets or PINs that earlier app versions may have stored in SQLite `sync_meta`.
+ */
+export async function migrateAndScrubLegacyPlaintextSecrets(): Promise<void> {
+  const legacyPin = await getSyncMeta("app_pin");
+  if (legacyPin) {
+    const existingSecurePin = await getSecureItem(SECURE_KEYS.APP_PIN_HASH);
+    if (!existingSecurePin && /^\d{4,6}$/.test(legacyPin.trim())) {
+      await setSecureItem(SECURE_KEYS.APP_PIN_HASH, hashPinWithSalt(legacyPin.trim()));
+    }
+    await deleteSyncMeta("app_pin");
   }
-  return (await getSyncMeta(key)) ?? "";
+
+  // Purge any accidental fallback token/key entries in SQLite sync_meta
+  for (const secretKey of Object.values(SECURE_KEYS)) {
+    await deleteSyncMeta(secretKey);
+  }
+}
+
+export async function hasAppPinConfigured(): Promise<boolean> {
+  await migrateAndScrubLegacyPlaintextSecrets();
+  const stored = await getSecureItem(SECURE_KEYS.APP_PIN_HASH);
+  return Boolean(stored);
+}
+
+export async function saveAppPin(pin: string): Promise<void> {
+  const clean = pin.trim();
+  if (!/^\d{4,6}$/.test(clean)) {
+    throw new Error("PIN harus berupa 4 hingga 6 digit angka.");
+  }
+  await setSecureItem(SECURE_KEYS.APP_PIN_HASH, hashPinWithSalt(clean));
+  await deleteSyncMeta("app_pin");
+}
+
+export async function verifyAppPin(pinAttempt: string): Promise<boolean> {
+  const stored = await getSecureItem(SECURE_KEYS.APP_PIN_HASH);
+  if (!stored) return true;
+  return verifySaltedPinHash(pinAttempt.trim(), stored);
+}
+
+export async function clearAppPin(): Promise<void> {
+  await setSecureItem(SECURE_KEYS.APP_PIN_HASH, "");
+  await deleteSyncMeta("app_pin");
 }
 
 export async function getIntegrationMode(): Promise<IntegrationMode> {
@@ -78,6 +139,11 @@ export async function getIntegrationConfig(): Promise<IntegrationConfig> {
     googleSheetId,
     googleDriveFolderId,
     googleUserEmail,
+    googleUserSubject,
+    useFullDriveScope,
+    enableDriveReceiptUpload,
+    enableAutoBackup,
+    language,
     geminiModel,
     backendApiUrl,
     geminiApiKey,
@@ -88,6 +154,11 @@ export async function getIntegrationConfig(): Promise<IntegrationConfig> {
     getSyncMeta(KEYS.GOOGLE_SHEET_ID),
     getSyncMeta(KEYS.GOOGLE_DRIVE_FOLDER_ID),
     getSyncMeta(KEYS.GOOGLE_USER_EMAIL),
+    getSyncMeta(KEYS.GOOGLE_USER_SUBJECT),
+    getSyncMeta(KEYS.USE_FULL_DRIVE_SCOPE),
+    getSyncMeta(KEYS.ENABLE_DRIVE_RECEIPT_UPLOAD),
+    getSyncMeta(KEYS.ENABLE_AUTO_BACKUP),
+    getSyncMeta(KEYS.APP_LANGUAGE),
     getSyncMeta(KEYS.GEMINI_MODEL),
     getSyncMeta(KEYS.BACKEND_API_URL),
     getSecureItem(SECURE_KEYS.GEMINI_API_KEY),
@@ -103,10 +174,14 @@ export async function getIntegrationConfig(): Promise<IntegrationConfig> {
     googleDriveFolderId:
       googleDriveFolderId || process.env.EXPO_PUBLIC_GOOGLE_DRIVE_FOLDER_ID?.trim() || "",
     googleUserEmail: googleUserEmail ?? "",
-    geminiApiKey:
-      geminiApiKey || process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim() || "",
+    googleUserSubject: googleUserSubject ?? "",
+    useFullDriveScope: useFullDriveScope === "true",
+    enableDriveReceiptUpload: enableDriveReceiptUpload === "true",
+    enableAutoBackup: enableAutoBackup === "true",
+    language: language === "en" ? "en" : "id",
+    geminiApiKey: geminiApiKey || "",
     geminiModel:
-      !geminiModel || geminiModel === "gemini-2.5-flash" || geminiModel === "gemini-2.5-pro"
+      !geminiModel || geminiModel.startsWith("gemini-2.")
         ? "gemini-3.5-flash-lite"
         : geminiModel,
     backendApiUrl: backendApiUrl || "",
@@ -133,6 +208,26 @@ export async function saveIntegrationConfig(
   }
   if (patch.googleUserEmail !== undefined) {
     tasks.push(setSyncMeta(KEYS.GOOGLE_USER_EMAIL, patch.googleUserEmail.trim()));
+  }
+  if (patch.googleUserSubject !== undefined) {
+    tasks.push(setSyncMeta(KEYS.GOOGLE_USER_SUBJECT, patch.googleUserSubject.trim()));
+  }
+  if (patch.useFullDriveScope !== undefined) {
+    tasks.push(setSyncMeta(KEYS.USE_FULL_DRIVE_SCOPE, patch.useFullDriveScope ? "true" : "false"));
+  }
+  if (patch.enableDriveReceiptUpload !== undefined) {
+    tasks.push(
+      setSyncMeta(
+        KEYS.ENABLE_DRIVE_RECEIPT_UPLOAD,
+        patch.enableDriveReceiptUpload ? "true" : "false"
+      )
+    );
+  }
+  if (patch.enableAutoBackup !== undefined) {
+    tasks.push(setSyncMeta(KEYS.ENABLE_AUTO_BACKUP, patch.enableAutoBackup ? "true" : "false"));
+  }
+  if (patch.language !== undefined) {
+    tasks.push(setSyncMeta(KEYS.APP_LANGUAGE, patch.language));
   }
   if (patch.geminiModel !== undefined) {
     tasks.push(
@@ -191,5 +286,6 @@ export async function clearGoogleTokens(): Promise<void> {
     setSecureItem(SECURE_KEYS.GOOGLE_REFRESH_TOKEN, ""),
     setSecureItem(SECURE_KEYS.GOOGLE_TOKEN_EXPIRES_AT, ""),
     setSyncMeta(KEYS.GOOGLE_USER_EMAIL, ""),
+    setSyncMeta(KEYS.GOOGLE_USER_SUBJECT, ""),
   ]);
 }
