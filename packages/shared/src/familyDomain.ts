@@ -42,7 +42,7 @@ export const NonNegativeRupiahSchema = IntegerRupiahSchema.nonnegative("Nominal 
 // 2. Multi-Workspace, Users & Accounts Schemas
 // ---------------------------------------------------------------------------
 
-export const WorkspaceTypeSchema = z.enum(["personal", "family"]);
+export const WorkspaceTypeSchema = z.enum(["personal", "family", "business"]);
 export type WorkspaceType = z.infer<typeof WorkspaceTypeSchema>;
 
 export const WorkspaceRoleSchema = z.enum(["owner", "admin", "member", "viewer"]);
@@ -61,6 +61,9 @@ export const WorkspaceSchema = z.object({
   created_at: z.string(),
   updated_at: z.string(),
   deleted_at: z.string().nullable().default(null),
+  // Mandatory workspaces (Pribadi / Keluarga) are permanent & locked. SQLite stores 0/1.
+  is_mandatory: z.preprocess((v) => v === true || v === 1, z.boolean()),
+  revision: z.number().int().positive().default(1),
 });
 export type Workspace = z.infer<typeof WorkspaceSchema>;
 
@@ -683,6 +686,7 @@ export const FAMILY_SHEET_V2_TABS = {
   BUDGET_LINES: "BudgetLines",
   SAVINGS_GOALS: "SavingsGoals",
   CHANGE_LOG: "ChangeLog",
+  WORKSPACES: "Workspaces",
 } as const;
 
 export const FAMILY_SHEET_V2_HEADERS: Record<
@@ -784,6 +788,18 @@ export const FAMILY_SHEET_V2_HEADERS: Record<
     "updated_at",
     "deleted_at",
   ],
+  Workspaces: [
+    "id",
+    "name",
+    "type",
+    "spreadsheet_id",
+    "currency_code",
+    "timezone",
+    "is_mandatory",
+    "revision",
+    "updated_at",
+    "deleted_at",
+  ],
   ChangeLog: [
     "event_id",
     "workspace_id",
@@ -807,6 +823,7 @@ export const SyncEntityTypeSchema = z.enum([
   "budget",
   "budget_line",
   "savings_goal",
+  "workspace",
 ]);
 export type SyncEntityType = z.infer<typeof SyncEntityTypeSchema>;
 
@@ -855,7 +872,7 @@ export interface SyncConflictRecord {
  * Invariant guard: Personal workspace changes MUST NEVER enter the Family sync queue.
  */
 export function shouldEnqueueForWorkspace(workspaceType: WorkspaceType): boolean {
-  return workspaceType === "family";
+  return workspaceType !== "personal";
 }
 
 export function detectSyncConflict(params: {

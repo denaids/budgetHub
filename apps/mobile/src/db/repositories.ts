@@ -4,6 +4,10 @@ import {
   MonthlyBudgetSchema,
   PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
   PERSONAL_TO_FAMILY_SHARED_TAG,
+  DEFAULT_BUSINESS_CATEGORIES,
+  DEFAULT_WORKSPACE_ACCOUNTS,
+  assertWorkspaceMutable,
+  validateCustomWorkspaceName,
   SavingsGoalSchema,
   V2CategorySchema,
   V2TransactionSchema,
@@ -191,10 +195,10 @@ export async function getCurrentUser(): Promise<{
 export async function listWorkspaces(): Promise<Workspace[]> {
   const db = await getDatabase();
   const rows = await db.getAllAsync<Workspace>(
-    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
+    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at, is_mandatory, revision
      FROM workspaces
      WHERE deleted_at IS NULL
-     ORDER BY CASE WHEN type = 'personal' THEN 0 ELSE 1 END, created_at ASC`
+     ORDER BY CASE type WHEN 'personal' THEN 0 WHEN 'family' THEN 1 ELSE 2 END, created_at ASC`
   );
   return rows.map((r) => WorkspaceSchema.parse(r));
 }
@@ -202,14 +206,14 @@ export async function listWorkspaces(): Promise<Workspace[]> {
 export async function getWorkspaceById(workspaceId: string): Promise<Workspace> {
   const db = await getDatabase();
   const row = await db.getFirstAsync<Workspace>(
-    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
+    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at, is_mandatory, revision
      FROM workspaces WHERE id = ? AND deleted_at IS NULL`,
     [workspaceId]
   );
   if (row) return WorkspaceSchema.parse(row);
 
   const fallback = await db.getFirstAsync<Workspace>(
-    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
+    `SELECT id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at, is_mandatory, revision
      FROM workspaces WHERE deleted_at IS NULL LIMIT 1`
   );
   if (!fallback) {
@@ -972,7 +976,7 @@ export async function saveV2Transaction(params: {
       );
       const uploadStatus = existingRcp?.drive_file_id
         ? "uploaded"
-        : params.enableDriveUpload && ws.type === "family"
+        : params.enableDriveUpload && ws.type !== "personal"
           ? "pending_upload"
           : "local_only";
 
@@ -2010,4 +2014,320 @@ export async function sharePersonalTransactionToFamily(params: {
   }
 
   return familyTx;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Dynamic Workspaces (Usaha A, Usaha B, ...) - only non-mandatory workspaces are mutable
+// ---------------------------------------------------------------------------
+
+export interface WorkspaceWithSheet extends Workspace {
+  spreadsheet_id: string | null;
+}
+
+export async function listWorkspacesWithSheets(): Promise<WorkspaceWithSheet[]> {
+  const db = await getDatabase();
+  const [list, integrations] = await Promise.all([
+    listWorkspaces(),
+    db.getAllAsync<{ workspace_id: string; spreadsheet_id: string | null }>(
+      "SELECT workspace_id, spreadsheet_id FROM workspace_integrations WHERE provider = 'google_sheets'"
+    ),
+  ]);
+  const map = new Map(integrations.map((i) => [i.workspace_id, i.spreadsheet_id]));
+  return list.map((w) => ({ ...w, spreadsheet_id: map.get(w.id) ?? null }));
+}
+
+export interface WorkspaceDirectoryRowData {
+  id: string;
+  name: string;
+  type: string;
+  spreadsheet_id: string | null;
+  currency_code: string;
+  timezone: string;
+  is_mandatory: boolean;
+  revision: number;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+/** Rows projected onto the `Workspaces` tab of the Keluarga spreadsheet (read-only overview). */
+export async function listWorkspaceDirectoryRows(): Promise<WorkspaceDirectoryRowData[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<{
+    id: string;
+    name: string;
+    type: string;
+    currency_code: string;
+    timezone: string;
+    is_mandatory: number;
+    revision: number;
+    updated_at: string;
+    deleted_at: string | null;
+    spreadsheet_id: string | null;
+  }>(
+    `SELECT w.id, w.name, w.type, w.currency_code, w.timezone, w.is_mandatory, w.revision,
+            w.updated_at, w.deleted_at, i.spreadsheet_id
+     FROM workspaces w
+     LEFT JOIN workspace_integrations i
+       ON i.workspace_id = w.id AND i.provider = 'google_sheets'
+     WHERE w.type != 'personal'
+     ORDER BY w.is_mandatory DESC, w.created_at ASC`
+  );
+  return rows.map((r) => ({
+    ...r,
+    // Keluarga's own spreadsheet is the sheet hosting this tab - not repeated here
+    spreadsheet_id: r.is_mandatory === 1 ? null : r.spreadsheet_id,
+    is_mandatory: r.is_mandatory === 1,
+  }));
+}
+
+async function enqueueWorkspaceDirectoryEventInTx(workspaceId: string, now: string): Promise<void> {
+  const db = await getDatabase();
+  const ws = await db.getFirstAsync<{
+    id: string;
+    name: string;
+    type: string;
+    owner_user_id: string;
+    currency_code: string;
+    timezone: string;
+    created_at: string;
+    updated_at: string;
+    deleted_at: string | null;
+    is_mandatory: number;
+    revision: number;
+  }>("SELECT * FROM workspaces WHERE id = ?", [workspaceId]);
+  // Mandatory / personal workspaces are never published to the directory.
+  if (!ws || ws.is_mandatory === 1 || ws.type !== "business") return;
+
+  const integ = await db.getFirstAsync<{ spreadsheet_id: string | null }>(
+    "SELECT spreadsheet_id FROM workspace_integrations WHERE workspace_id = ? AND provider = 'google_sheets'",
+    [workspaceId]
+  );
+
+  await enqueueFamilySyncEventInTx({
+    workspaceId: FAMILY_WORKSPACE_ID,
+    workspaceType: "family",
+    entityType: "workspace",
+    entityId: ws.id,
+    operation: ws.deleted_at ? "delete" : "upsert",
+    revision: ws.revision,
+    baseRevision: Math.max(0, ws.revision - 1),
+    payload: {
+      id: ws.id,
+      name: ws.name,
+      type: "business",
+      owner_user_id: ws.owner_user_id,
+      currency_code: ws.currency_code,
+      timezone: ws.timezone,
+      spreadsheet_id: integ?.spreadsheet_id ?? null,
+      created_at: ws.created_at,
+      updated_at: ws.updated_at,
+      revision: ws.revision,
+      deleted_at: ws.deleted_at,
+    },
+    now,
+  });
+}
+
+async function getMutableWorkspaceRow(workspaceId: string) {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{
+    id: string;
+    name: string;
+    type: string;
+    is_mandatory: number;
+    revision: number;
+    deleted_at: string | null;
+  }>("SELECT id, name, type, is_mandatory, revision, deleted_at FROM workspaces WHERE id = ?", [
+    workspaceId,
+  ]);
+  if (!row || row.deleted_at) throw new Error("Ruang usaha tidak ditemukan.");
+  assertWorkspaceMutable({ name: row.name, is_mandatory: row.is_mandatory === 1 });
+  if (row.type !== "business") throw new Error("Hanya ruang usaha dinamis yang dapat dimodifikasi.");
+  return row;
+}
+
+/**
+ * Creates a dynamic business workspace (e.g. "Usaha A") with its own accounts & categories.
+ * The Google Spreadsheet is created separately (needs network) via setWorkspaceSpreadsheet().
+ */
+export async function createCustomWorkspace(params: { name: string }): Promise<Workspace> {
+  const cleanName = validateCustomWorkspaceName(params.name);
+  const db = await getDatabase();
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const dup = await db.getFirstAsync<{ id: string }>(
+    "SELECT id FROM workspaces WHERE lower(name) = lower(?) AND deleted_at IS NULL",
+    [cleanName]
+  );
+  if (dup) throw new Error(`Ruang "${cleanName}" sudah ada.`);
+
+  const wsId = `ws-biz-${generateUuid().slice(0, 8)}`;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT INTO workspaces (
+        id, name, type, owner_user_id, currency_code, timezone,
+        created_at, updated_at, deleted_at, is_mandatory, revision
+      ) VALUES (?, ?, 'business', ?, 'IDR', 'Asia/Jakarta', ?, ?, NULL, 0, 1)`,
+      [wsId, cleanName, user.id, now, now]
+    );
+    await db.runAsync(
+      `INSERT INTO workspace_members (
+        id, workspace_id, user_id, display_name, email, role, status, joined_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'owner', 'active', ?, ?, ?)`,
+      [
+        `${wsId}-mbr-owner`,
+        wsId,
+        user.id,
+        user.display_name ?? "Saya",
+        user.email ?? "",
+        now,
+        now,
+        now,
+      ]
+    );
+
+    for (const acc of DEFAULT_WORKSPACE_ACCOUNTS) {
+      const account = AccountSchema.parse({
+        id: `${wsId}-acc-${acc.suffix}`,
+        workspace_id: wsId,
+        name: acc.name,
+        type: acc.type,
+        opening_balance: acc.opening_balance,
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        origin_device_id: deviceId,
+        deleted_at: null,
+      });
+      await db.runAsync(
+        `INSERT INTO accounts (
+          id, workspace_id, name, type, opening_balance, is_archived,
+          created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 1, ?, NULL)`,
+        [account.id, wsId, account.name, account.type, account.opening_balance, now, now, deviceId]
+      );
+      await enqueueFamilySyncEventInTx({
+        workspaceId: wsId,
+        workspaceType: "business",
+        entityType: "account",
+        entityId: account.id,
+        operation: "upsert",
+        revision: 1,
+        baseRevision: 0,
+        payload: account,
+        now,
+      });
+    }
+
+    for (const row of DEFAULT_BUSINESS_CATEGORIES) {
+      const category = V2CategorySchema.parse({
+        id: `${wsId}-${row[0]}`,
+        workspace_id: wsId,
+        group_name: row[1],
+        name: row[2],
+        type: row[3],
+        parent_id: null,
+        icon: row[4],
+        color: null,
+        is_system: false,
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        origin_device_id: deviceId,
+        deleted_at: null,
+      });
+      await db.runAsync(
+        `INSERT INTO categories (
+          id, workspace_id, group_name, name, type, parent_id, icon, color,
+          is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 0, 0, ?, ?, 1, ?, NULL)`,
+        [category.id, wsId, category.group_name, category.name, category.type, category.icon, now, now, deviceId]
+      );
+      await enqueueFamilySyncEventInTx({
+        workspaceId: wsId,
+        workspaceType: "business",
+        entityType: "category",
+        entityId: category.id,
+        operation: "upsert",
+        revision: 1,
+        baseRevision: 0,
+        payload: category,
+        now,
+      });
+    }
+
+    await enqueueWorkspaceDirectoryEventInTx(wsId, now);
+    await appendAuditLogInTx({
+      workspaceId: wsId,
+      actorUserId: user.id,
+      deviceId,
+      action: "workspace.create",
+      entityType: "workspace",
+      entityId: wsId,
+      now,
+    });
+  });
+
+  return getWorkspaceById(wsId);
+}
+
+export async function renameCustomWorkspace(workspaceId: string, name: string): Promise<void> {
+  const cleanName = validateCustomWorkspaceName(name);
+  const row = await getMutableWorkspaceRow(workspaceId);
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE workspaces SET name = ?, revision = ?, updated_at = ? WHERE id = ?",
+      [cleanName, row.revision + 1, now, workspaceId]
+    );
+    await enqueueWorkspaceDirectoryEventInTx(workspaceId, now);
+  });
+}
+
+export async function archiveCustomWorkspace(workspaceId: string): Promise<void> {
+  const row = await getMutableWorkspaceRow(workspaceId);
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE workspaces SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+      [now, row.revision + 1, now, workspaceId]
+    );
+    await enqueueWorkspaceDirectoryEventInTx(workspaceId, now);
+  });
+  if ((await getActiveWorkspaceId()) === workspaceId) {
+    await setActiveWorkspaceId(PERSONAL_WORKSPACE_ID);
+  }
+}
+
+/** Links a (newly created) Google Spreadsheet to a dynamic workspace and publishes it to the directory. */
+export async function setWorkspaceSpreadsheet(
+  workspaceId: string,
+  spreadsheetId: string
+): Promise<void> {
+  const row = await getMutableWorkspaceRow(workspaceId);
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT INTO workspace_integrations (
+        id, workspace_id, provider, spreadsheet_id, drive_folder_id, configuration_json, created_at, updated_at
+      ) VALUES (?, ?, 'google_sheets', ?, NULL, NULL, ?, ?)
+      ON CONFLICT(workspace_id, provider) DO UPDATE SET
+        spreadsheet_id = excluded.spreadsheet_id, updated_at = excluded.updated_at`,
+      [`${workspaceId}-int-sheets`, workspaceId, spreadsheetId.trim(), now, now]
+    );
+    await db.runAsync("UPDATE workspaces SET revision = ?, updated_at = ? WHERE id = ?", [
+      row.revision + 1,
+      now,
+      workspaceId,
+    ]);
+    await enqueueWorkspaceDirectoryEventInTx(workspaceId, now);
+  });
 }

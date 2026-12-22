@@ -28,7 +28,7 @@ import {
 import { exportSheetsSnapshotMobile } from "../services/googleSheetsClient";
 import { getIntegrationMode } from "../services/integrationConfig";
 import { getDatabase, getSyncMeta, setSyncMeta } from "./database";
-import { DEFAULT_LOCAL_USER_ID, PERSONAL_WORKSPACE_ID } from "./migrations";
+import { DEFAULT_LOCAL_USER_ID, FAMILY_WORKSPACE_ID, PERSONAL_WORKSPACE_ID } from "./migrations";
 
 export interface OfflineStorageSummary {
   workspaces: number;
@@ -214,22 +214,53 @@ async function applyV2SnapshotToDatabase(
     }
 
     for (const ws of snapshot.workspaces) {
-      await db.runAsync(
-        `INSERT OR REPLACE INTO workspaces (
-          id, name, type, owner_user_id, currency_code, timezone, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          ws.id,
-          ws.name,
-          ws.type,
-          ws.owner_user_id,
-          ws.currency_code,
-          ws.timezone,
-          ws.created_at,
-          ws.updated_at,
-          ws.deleted_at,
-        ]
-      );
+      // Never REPLACE a workspace row (FK cascade would wipe its children in MERGE mode).
+      // Mandatory workspaces are never overwritten; custom ones are upserted.
+      const isMandatory =
+        ws.is_mandatory || ws.id === PERSONAL_WORKSPACE_ID || ws.id === FAMILY_WORKSPACE_ID;
+      if (isMandatory) {
+        await db.runAsync(
+          `INSERT OR IGNORE INTO workspaces (
+            id, name, type, owner_user_id, currency_code, timezone,
+            created_at, updated_at, deleted_at, is_mandatory, revision
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)`,
+          [
+            ws.id,
+            ws.name,
+            ws.type,
+            ws.owner_user_id,
+            ws.currency_code,
+            ws.timezone,
+            ws.created_at,
+            ws.updated_at,
+            ws.revision,
+          ]
+        );
+      } else {
+        await db.runAsync(
+          `INSERT INTO workspaces (
+            id, name, type, owner_user_id, currency_code, timezone,
+            created_at, updated_at, deleted_at, is_mandatory, revision
+          ) VALUES (?, ?, 'business', ?, ?, ?, ?, ?, ?, 0, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            revision = excluded.revision
+          WHERE workspaces.is_mandatory = 0`,
+          [
+            ws.id,
+            ws.name,
+            ws.owner_user_id,
+            ws.currency_code,
+            ws.timezone,
+            ws.created_at,
+            ws.updated_at,
+            ws.deleted_at,
+            ws.revision,
+          ]
+        );
+      }
     }
 
     for (const acc of snapshot.accounts) {

@@ -22,9 +22,23 @@ export interface PullChangeLogResult {
   skippedMalformedCount: number;
 }
 
+export interface WorkspaceDirectoryRow {
+  id: string;
+  name: string;
+  type: string;
+  spreadsheet_id: string | null;
+  currency_code: string;
+  timezone: string;
+  is_mandatory: boolean;
+  revision: number;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
 export interface FamilySheetSnapshotProjection {
   workspaceId: string;
   workspaceName: string;
+  workspaceDirectory?: WorkspaceDirectoryRow[];
   members: WorkspaceMember[];
   accounts: Account[];
   categories: V2Category[];

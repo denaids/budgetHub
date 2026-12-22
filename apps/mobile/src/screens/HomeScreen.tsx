@@ -16,6 +16,7 @@ import {
   View,
 } from "react-native";
 import { ContributeToFamilyModal } from "../components/PersonalFamilyBridgeModals";
+import { WorkspaceManagerModal } from "../components/WorkspaceManagerModal";
 import {
   getConsolidatedLocalOverview,
   getWorkspaceDashboardData,
@@ -63,6 +64,7 @@ export function HomeScreen({
   const [consolidated, setConsolidated] = useState<ConsolidatedLocalOverview | null>(null);
   const [showConsolidated, setShowConsolidated] = useState(false);
   const [showContributeModal, setShowContributeModal] = useState(false);
+  const [showWsManager, setShowWsManager] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -136,11 +138,14 @@ export function HomeScreen({
               onPress={() => onSwitchWorkspace(ws.id)}
             >
               <Text style={[styles.wsPillText, active && styles.wsPillTextActive]}>
-                {ws.type === "personal" ? "Pribadi" : "Keluarga"}
+                {ws.type === "personal" ? "Pribadi" : ws.type === "family" ? "Keluarga" : ws.name}
               </Text>
             </TouchableOpacity>
           );
         })}
+        <TouchableOpacity style={styles.wsManageBtn} onPress={() => setShowWsManager(true)}>
+          <Text style={styles.wsManageText}>+ Kelola</Text>
+        </TouchableOpacity>
       </View>
 
       {workspace.type === "personal" && (
@@ -520,6 +525,15 @@ export function HomeScreen({
           onDataChanged();
         }}
       />
+
+      <WorkspaceManagerModal
+        visible={showWsManager}
+        onClose={() => setShowWsManager(false)}
+        onChanged={() => {
+          loadDashboard();
+          onDataChanged();
+        }}
+      />
     </View>
   );
 }
@@ -528,13 +542,15 @@ const styles = StyleSheet.create({
   container: { gap: 12 },
   wsBar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     backgroundColor: "#E2E8F0",
     borderRadius: 12,
     padding: 4,
     gap: 4,
   },
   wsPill: {
-    flex: 1,
+    flexGrow: 1,
+    minWidth: 84,
     paddingVertical: 8,
     borderRadius: 9,
     alignItems: "center",
@@ -542,6 +558,15 @@ const styles = StyleSheet.create({
   wsPillActive: { backgroundColor: colors.white },
   wsPillText: { fontSize: 13, fontWeight: "600", color: colors.muted },
   wsPillTextActive: { color: colors.primary, fontWeight: "700" },
+  wsManageBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 9,
+    backgroundColor: colors.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  wsManageText: { fontSize: 12, fontWeight: "700", color: colors.primary },
   privacyBanner: {
     backgroundColor: "#F0FDF4",
     borderWidth: 1,

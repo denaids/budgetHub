@@ -6,7 +6,7 @@ import {
 import type * as SQLite from "expo-sqlite";
 import { SQLITE_SCHEMA_STATEMENTS } from "./schema";
 
-export const CURRENT_DB_VERSION = 4;
+export const CURRENT_DB_VERSION = 5;
 
 export const DEFAULT_LOCAL_USER_ID = "usr-local-owner";
 export const PERSONAL_WORKSPACE_ID = "ws-personal-default";
@@ -652,5 +652,57 @@ export async function runDatabaseMigrations(db: SQLite.SQLiteDatabase): Promise<
     });
 
     await db.execAsync("PRAGMA user_version = 4;");
+  }
+
+  if (currentVersion < 5) {
+    // Rebuild `workspaces` to (a) allow type 'business', (b) add is_mandatory + revision.
+    // PRAGMA foreign_keys cannot be toggled inside a transaction, so wrap around it.
+    await db.execAsync("PRAGMA foreign_keys = OFF;");
+    try {
+      await db.withTransactionAsync(async () => {
+        await db.execAsync(`CREATE TABLE workspaces_new (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL CHECK (type IN ('personal', 'family', 'business')),
+          owner_user_id TEXT NOT NULL,
+          currency_code TEXT NOT NULL DEFAULT 'IDR',
+          timezone TEXT NOT NULL DEFAULT 'Asia/Jakarta',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT,
+          is_mandatory INTEGER NOT NULL DEFAULT 0,
+          revision INTEGER NOT NULL DEFAULT 1
+        );`);
+        await db.execAsync(`INSERT INTO workspaces_new (
+          id, name, type, owner_user_id, currency_code, timezone,
+          created_at, updated_at, deleted_at, is_mandatory, revision
+        ) SELECT
+          id, name, type, owner_user_id, currency_code, timezone,
+          created_at, updated_at, deleted_at,
+          CASE WHEN type IN ('personal', 'family') THEN 1 ELSE 0 END, 1
+        FROM workspaces;`);
+        await db.execAsync("DROP TABLE workspaces;");
+        await db.execAsync("ALTER TABLE workspaces_new RENAME TO workspaces;");
+
+        // DB-level lock: Pribadi & Keluarga (is_mandatory = 1) can never be renamed,
+        // re-typed, archived, or deleted - regardless of which code path tries to.
+        await db.execAsync(`CREATE TRIGGER IF NOT EXISTS trg_workspaces_mandatory_no_update
+          BEFORE UPDATE OF name, type, deleted_at, is_mandatory ON workspaces
+          WHEN OLD.is_mandatory = 1
+          BEGIN
+            SELECT RAISE(ABORT, 'Workspace wajib (Pribadi/Keluarga) bersifat permanen dan tidak dapat diubah.');
+          END;`);
+        await db.execAsync(`CREATE TRIGGER IF NOT EXISTS trg_workspaces_mandatory_no_delete
+          BEFORE DELETE ON workspaces
+          WHEN OLD.is_mandatory = 1
+          BEGIN
+            SELECT RAISE(ABORT, 'Workspace wajib (Pribadi/Keluarga) tidak dapat dihapus.');
+          END;`);
+      });
+    } finally {
+      await db.execAsync("PRAGMA foreign_keys = ON;");
+    }
+
+    await db.execAsync("PRAGMA user_version = 5;");
   }
 }

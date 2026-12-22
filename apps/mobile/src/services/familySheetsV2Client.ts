@@ -66,11 +66,21 @@ export async function createFamilySpreadsheetV2Mobile(
 }
 
 export class GoogleFamilySheetRepository implements FamilySheetRepository {
+  /** Each workspace (Keluarga / Usaha X) is bound to its own spreadsheet. */
+  constructor(private readonly boundSpreadsheetId?: string) {}
+
+  private async resolveSpreadsheetId(): Promise<string> {
+    if (this.boundSpreadsheetId && this.boundSpreadsheetId.trim()) {
+      return this.boundSpreadsheetId.trim();
+    }
+    return requireConfiguredSpreadsheetId();
+  }
+
   async ensureFamilySchema(
     workspaceId: string,
     workspaceName: string
   ): Promise<{ spreadsheetId: string }> {
-    const spreadsheetId = await requireConfiguredSpreadsheetId();
+    const spreadsheetId = await this.resolveSpreadsheetId();
     const meta = await sheetsV2Fetch<{
       sheets?: Array<{ properties?: { title?: string } }>;
     }>(`/${encodeURIComponent(spreadsheetId)}`);
@@ -168,7 +178,7 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
     events: readonly SyncEventEnvelope[]
   ): Promise<{ appended: number; deduplicated: number }> {
     if (events.length === 0) return { appended: 0, deduplicated: 0 };
-    const spreadsheetId = await requireConfiguredSpreadsheetId();
+    const spreadsheetId = await this.resolveSpreadsheetId();
 
     // Check existing event IDs in ChangeLog!A2:A for idempotent retry after network timeout
     const existingIdsRes = await sheetsV2Fetch<{ values?: string[][] }>(
@@ -213,7 +223,7 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
     fromRowCursor: number,
     batchSize = 200
   ): Promise<PullChangeLogResult> {
-    const spreadsheetId = await requireConfiguredSpreadsheetId();
+    const spreadsheetId = await this.resolveSpreadsheetId();
     const startRow = Math.max(2, Math.floor(fromRowCursor));
     const endRow = startRow + Math.max(10, batchSize) - 1;
 
@@ -273,7 +283,7 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
    * while `ChangeLog` remains the authoritative append-only sync event log.
    */
   async projectSnapshotTabs(snapshot: FamilySheetSnapshotProjection): Promise<void> {
-    const spreadsheetId = await requireConfiguredSpreadsheetId();
+    const spreadsheetId = await this.resolveSpreadsheetId();
 
     const clearRanges = [
       FAMILY_SHEET_V2_TABS.MEMBERS,
@@ -283,6 +293,7 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
       FAMILY_SHEET_V2_TABS.BUDGETS,
       FAMILY_SHEET_V2_TABS.BUDGET_LINES,
       FAMILY_SHEET_V2_TABS.SAVINGS_GOALS,
+      FAMILY_SHEET_V2_TABS.WORKSPACES,
     ].map((t) => `${t}!A2:Z`);
 
     await sheetsV2Fetch(
@@ -429,6 +440,24 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
       });
     }
 
+    if (snapshot.workspaceDirectory && snapshot.workspaceDirectory.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.WORKSPACES}!A2`,
+        values: snapshot.workspaceDirectory.map((w) => [
+          w.id,
+          w.name,
+          w.type,
+          w.spreadsheet_id ?? "",
+          w.currency_code,
+          w.timezone,
+          w.is_mandatory ? "TRUE" : "FALSE",
+          w.revision,
+          w.updated_at,
+          w.deleted_at ?? "",
+        ]),
+      });
+    }
+
     if (data.length > 0) {
       await sheetsV2Fetch(
         `/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
@@ -446,3 +475,15 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
 
 export const defaultFamilySheetRepository: FamilySheetRepository =
   new GoogleFamilySheetRepository();
+
+/**
+ * Creates a brand-new standalone Google Spreadsheet for a dynamic workspace (e.g. "Usaha A").
+ * Does NOT touch the global Keluarga sheet setting.
+ */
+export async function createWorkspaceSpreadsheetMobile(title: string): Promise<string> {
+  const created = await sheetsV2Fetch<{ spreadsheetId: string }>("", {
+    method: "POST",
+    body: JSON.stringify({ properties: { title } }),
+  });
+  return created.spreadsheetId;
+}

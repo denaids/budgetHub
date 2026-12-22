@@ -184,16 +184,24 @@ export default function App() {
     setRefreshTrigger((n) => n + 1);
   };
 
-  const handleSync = async () => {
+  const handleSync = async (overrideWorkspaceId?: string) => {
     if (syncing) return;
+    const targetWsId =
+      overrideWorkspaceId ??
+      (activeWorkspace && activeWorkspace.type !== "personal"
+        ? activeWorkspace.id
+        : FAMILY_WORKSPACE_ID);
+    const targetWsName =
+      workspaces.find((w) => w.id === targetWsId)?.name ?? "Keluarga";
+
     setSyncing(true);
     setSyncMessage(null);
     try {
-      const result = await runFullSync();
-      setSyncStats(result.stats);
+      const result = await runFullSync(targetWsId);
+      await refreshAppState(activeWorkspace?.id);
       setRefreshTrigger((n) => n + 1);
       setSyncMessage(
-        `Sinkron Family selesai (${result.pushed} terkirim, ${result.eventsPulled} pembaruan diterima${
+        `Sinkron ${targetWsName} selesai (${result.pushed} terkirim, ${result.eventsPulled} pembaruan diterima${
           result.conflictsDetected > 0 ? `, ${result.conflictsDetected} konflik perlu ditinjau` : ""
         }).`
       );
@@ -263,7 +271,7 @@ export default function App() {
             ? `${syncStats.failed_count} Gagal Sinkron (Ketuk Ulangi)`
             : syncStats.ui_state === "READY_TO_SYNC"
               ? `${syncStats.pending_count} Menunggu Sinkron`
-              : "Family Tersinkron";
+              : `${activeWorkspace?.name ?? "Keluarga"} Tersinkron`;
 
   if (locked) {
     return (
@@ -344,10 +352,10 @@ export default function App() {
                 />
               </TouchableOpacity>
 
-              {activeWorkspace?.type === "family" && (
+              {activeWorkspace && activeWorkspace.type !== "personal" && (
                 <TouchableOpacity
                   style={[styles.syncButton, syncing && styles.syncButtonDisabled]}
-                  onPress={handleSync}
+                  onPress={() => handleSync()}
                   disabled={syncing || !dbReady}
                 >
                   {syncing ? (
@@ -368,7 +376,7 @@ export default function App() {
             <Text style={styles.syncStatusText}>
               {dbReady ? syncStatusLabel : "Menyiapkan SQLite v2..."}
             </Text>
-            {activeWorkspace?.type === "family" && syncStats.last_synced_at && (
+            {activeWorkspace && activeWorkspace.type !== "personal" && syncStats.last_synced_at && (
               <Text style={styles.syncTimestamp}>
                 • {new Date(syncStats.last_synced_at).toLocaleTimeString("id-ID")}
               </Text>
@@ -433,7 +441,7 @@ export default function App() {
             <FamilyScreen
               refreshTrigger={refreshTrigger}
               syncing={syncing}
-              onTriggerSync={handleSync}
+              onTriggerSync={() => handleSync(FAMILY_WORKSPACE_ID)}
               onOpenSettings={() => setActiveScreen("settings")}
               onDataChanged={() => {
                 refreshAppState();

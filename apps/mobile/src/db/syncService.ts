@@ -6,6 +6,7 @@ import {
   SavingsGoalSchema,
   V2CategorySchema,
   V2TransactionBaseSchema,
+  WorkspaceDirectoryEntrySchema,
   computeRetryBackoffMs,
   detectSyncConflict,
   generateUuid,
@@ -27,7 +28,7 @@ import {
 } from "@budget-hub/shared";
 import { apiFetch } from "../lib/api";
 import type { FamilySheetRepository } from "../services/adapters";
-import { defaultFamilySheetRepository } from "../services/familySheetsV2Client";
+import { GoogleFamilySheetRepository } from "../services/familySheetsV2Client";
 import { uploadReceiptEvidenceMobile } from "../services/googleDriveClient";
 import { getIntegrationConfig } from "../services/integrationConfig";
 import {
@@ -43,6 +44,7 @@ import {
   getWorkspaceById,
   listAccounts,
   listV2Categories,
+  listWorkspaceDirectoryRows,
   listWorkspaceMembers,
 } from "./repositories";
 
@@ -244,6 +246,7 @@ async function getLocalEntityState(
     budget: "budgets",
     budget_line: "budget_lines",
     savings_goal: "savings_goals",
+    workspace: "workspaces",
   };
   const table = tableMap[entityType];
   const row = await db.getFirstAsync<Record<string, unknown>>(
@@ -426,6 +429,65 @@ async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void
         );
       }
     }
+  } else if (ev.entityType === "workspace") {
+    // Workspace directory (Usaha A, Usaha B, ...). Literal type 'business' in the schema + the
+    // `is_mandatory = 0` guard guarantee Pribadi / Keluarga can never be overwritten remotely.
+    const entry = WorkspaceDirectoryEntrySchema.parse(rawPayload);
+    const deletedAt =
+      ev.operation === "delete" ? (entry.deleted_at ?? ev.occurredAt) : entry.deleted_at;
+    await db.runAsync(
+      `INSERT INTO workspaces (
+        id, name, type, owner_user_id, currency_code, timezone,
+        created_at, updated_at, deleted_at, is_mandatory, revision
+      ) VALUES (?, ?, 'business', ?, ?, ?, ?, ?, ?, 0, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        owner_user_id = excluded.owner_user_id,
+        currency_code = excluded.currency_code,
+        timezone = excluded.timezone,
+        updated_at = excluded.updated_at,
+        deleted_at = excluded.deleted_at,
+        revision = excluded.revision
+      WHERE workspaces.is_mandatory = 0`,
+      [
+        entry.id,
+        entry.name,
+        entry.owner_user_id,
+        entry.currency_code,
+        entry.timezone,
+        entry.created_at,
+        entry.updated_at,
+        deletedAt,
+        ev.revision,
+      ]
+    );
+    if (entry.spreadsheet_id) {
+      await db.runAsync(
+        `INSERT INTO workspace_integrations (
+          id, workspace_id, provider, spreadsheet_id, drive_folder_id, configuration_json, created_at, updated_at
+        ) VALUES (?, ?, 'google_sheets', ?, NULL, NULL, ?, ?)
+        ON CONFLICT(workspace_id, provider) DO UPDATE SET
+          spreadsheet_id = excluded.spreadsheet_id,
+          updated_at = excluded.updated_at`,
+        [`${entry.id}-int-sheets`, entry.id, entry.spreadsheet_id, now, now]
+      );
+    }
+    const localUser = await getCurrentUser();
+    await db.runAsync(
+      `INSERT OR IGNORE INTO workspace_members (
+        id, workspace_id, user_id, display_name, email, role, status, joined_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'member', 'active', ?, ?, ?)`,
+      [
+        `${entry.id}-mbr-${localUser.id}`,
+        entry.id,
+        localUser.id,
+        localUser.display_name ?? "Saya",
+        localUser.email ?? "",
+        now,
+        now,
+        now,
+      ]
+    );
   } else if (ev.entityType === "savings_goal") {
     if (ev.operation === "delete") {
       await db.runAsync(
@@ -471,7 +533,8 @@ async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void
  * 6. Projects materialized tabs for family spreadsheet readability.
  */
 export async function runFullSync(
-  sheetRepo: FamilySheetRepository = defaultFamilySheetRepository
+  workspaceId: string = FAMILY_WORKSPACE_ID,
+  sheetRepoOverride?: FamilySheetRepository
 ): Promise<{
   pushed: number;
   failed: number;
@@ -481,13 +544,19 @@ export async function runFullSync(
 }> {
   const cfg = await getIntegrationConfig();
   const db = await getDatabase();
-  const familyWs = await getWorkspaceById(FAMILY_WORKSPACE_ID);
+  // Kept as `familyWs` for minimal diff: it is the target shared workspace (Keluarga or Usaha X).
+  const familyWs = await getWorkspaceById(workspaceId);
+  if (!shouldEnqueueForWorkspace(familyWs.type)) {
+    throw new Error("Workspace Pribadi bersifat lokal & tidak pernah disinkronkan ke Google Sheets.");
+  }
 
-  // Hard Guard: Purge any stray non-family items if ever present
-  await db.runAsync("DELETE FROM sync_queue_v2 WHERE workspace_id != ?", [familyWs.id]);
+  // Hard Guard: Purge any stray Personal-workspace items from the sync queue if ever present
+  await db.runAsync(
+    "DELETE FROM sync_queue_v2 WHERE workspace_id IN (SELECT id FROM workspaces WHERE type = 'personal')"
+  );
 
-  // Support optional Backend API mode seamlessly when selected
-  if (cfg.mode === "backend") {
+  // Support optional Backend API mode (Keluarga only)
+  if (cfg.mode === "backend" && familyWs.id === FAMILY_WORKSPACE_ID) {
     const res = await apiFetch<{ data: Transaction[] }>("/api/transactions");
     const now = new Date().toISOString();
     await setSyncMeta("last_synced_at", now);
@@ -504,6 +573,23 @@ export async function runFullSync(
   const now = new Date().toISOString();
   const deviceId = await getOrCreateDeviceId();
   const user = await getCurrentUser();
+
+  // Each workspace owns its own Google Spreadsheet (workspace_integrations); Keluarga falls back
+  // to the legacy global Sheet ID setting.
+  const integRow = await db.getFirstAsync<{ spreadsheet_id: string | null }>(
+    "SELECT spreadsheet_id FROM workspace_integrations WHERE workspace_id = ? AND provider = 'google_sheets'",
+    [familyWs.id]
+  );
+  const resolvedSheetId =
+    integRow?.spreadsheet_id?.trim() ||
+    (familyWs.id === FAMILY_WORKSPACE_ID ? cfg.googleSheetId : "");
+  if (!resolvedSheetId) {
+    throw new Error(
+      `Google Spreadsheet untuk "${familyWs.name}" belum dibuat/dihubungkan. Buka Kelola Ruang untuk membuatnya.`
+    );
+  }
+  const sheetRepo: FamilySheetRepository =
+    sheetRepoOverride ?? new GoogleFamilySheetRepository(resolvedSheetId);
 
   try {
     await sheetRepo.ensureFamilySchema(familyWs.id, familyWs.name);
@@ -717,7 +803,10 @@ export async function runFullSync(
           ),
         ]);
 
+      const workspaceDirectory =
+        familyWs.id === FAMILY_WORKSPACE_ID ? await listWorkspaceDirectoryRows() : undefined;
       await sheetRepo.projectSnapshotTabs({
+        workspaceDirectory,
         workspaceId: familyWs.id,
         workspaceName: familyWs.name,
         members,

@@ -18,7 +18,7 @@ Dokumen ini mendefinisikan skema SQLite lokal (`apps/mobile/src/db/`) beserta at
 ### Identitas & Workspace
 - **`users`**: `id` (PK), `google_subject` (UNIQUE nullable — identitas stabil OAuth `sub`), `email`, `display_name`, `photo_url`, `created_at`, `updated_at`.
 - **`devices`**: `id` (PK), `user_id` (FK), `device_name`, `platform`, `created_at`, `last_seen_at`.
-- **`workspaces`**: `id` (PK), `name`, `type` (`'personal' | 'family'`), `owner_user_id`, `currency_code` (`'IDR'`), `timezone` (`'Asia/Jakarta'`), `created_at`, `updated_at`, `deleted_at`.
+- **`workspaces`**: `id` (PK), `name`, `type` (`'personal' | 'family' | 'business'`), `owner_user_id`, `currency_code` (`'IDR'`), `timezone` (`'Asia/Jakarta'`), `is_mandatory` (`INTEGER`, `1` untuk Pribadi & Keluarga yang terkunci permanen oleh trigger SQLite), `revision` (`INTEGER`), `created_at`, `updated_at`, `deleted_at`.
 - **`workspace_members`**: `id` (PK), `workspace_id` (FK), `user_id`, `display_name`, `email`, `role` (`'owner' | 'admin' | 'member' | 'viewer'`), `status` (`'active' | 'invited' | 'removed'`), `joined_at`, `created_at`, `updated_at`, `UNIQUE(workspace_id, user_id)`.
 - **`workspace_integrations`**: `id` (PK), `workspace_id` (FK), `provider` (`'google_sheets' | 'google_drive'`), `spreadsheet_id`, `drive_folder_id`, `configuration_json`, `created_at`, `updated_at`.
 

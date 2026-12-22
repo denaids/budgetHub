@@ -21,6 +21,7 @@ Satu file Google Spreadsheet per **Family Workspace** dengan 10 tab berversi:
 | `Budgets` | `id, workspace_id, name, period_type, period_start, period_end, revision, updated_at, deleted_at` | Header anggaran periode bulanan |
 | `BudgetLines` | `id, budget_id, category_id, amount, notes, updated_at` | Alokasi anggaran per kategori |
 | `SavingsGoals` | `id, workspace_id, name, target_amount, current_amount, target_date, linked_account_id, revision, updated_at, deleted_at` | Target tabungan, saldo terkumpul, & due date keluarga |
+| `Workspaces` | `id, name, type, spreadsheet_id, currency_code, timezone, is_mandatory, revision, updated_at, deleted_at` | Direktori ruang usaha dinamis (khusus di GSheet Keluarga) beserta ID spreadsheet masing-masing |
 | `ChangeLog` | `event_id, workspace_id, entity_type, entity_id, operation, revision, base_revision, origin_device_id, actor_user_id, occurred_at, schema_version, payload_json` | **Append-only event log** sumber sinkronisasi incremental antar perangkat |
 
 ---
