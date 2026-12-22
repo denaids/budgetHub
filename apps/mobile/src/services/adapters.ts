@@ -1,12 +1,15 @@
 import type {
   Account,
   BudgetLine,
+  BusinessCashClose,
+  BusinessInvoice,
   MonthlyBudget,
   SavingsGoal,
   SyncEventEnvelope,
   ValidatedOcrDraftResult,
   V2Category,
   V2Transaction,
+  Workspace,
   WorkspaceMember,
 } from "@budget-hub/shared";
 import type { DriveBackupFileItem } from "./googleDriveClient";
@@ -38,6 +41,7 @@ export interface WorkspaceDirectoryRow {
 export interface FamilySheetSnapshotProjection {
   workspaceId: string;
   workspaceName: string;
+  workspaceType?: Workspace["type"];
   workspaceDirectory?: WorkspaceDirectoryRow[];
   members: WorkspaceMember[];
   accounts: Account[];
@@ -46,6 +50,8 @@ export interface FamilySheetSnapshotProjection {
   budgets: MonthlyBudget[];
   budgetLines: BudgetLine[];
   savingsGoals: SavingsGoal[];
+  businessInvoices?: BusinessInvoice[];
+  businessCashCloses?: BusinessCashClose[];
 }
 
 export interface FamilySheetRepository {

@@ -36,8 +36,12 @@ Dokumen ini mendefinisikan skema SQLite lokal (`apps/mobile/src/db/`) beserta at
   - `goal_contributions`: `id` (PK), `goal_id` (FK), `transaction_id`, `amount` (`INTEGER`), `contribution_date`, `created_at`.
 - **`receipts`**: `id` (PK), `workspace_id` (FK), `transaction_id`, `local_uri`, `drive_file_id`, `drive_file_url`, `mime_type`, `file_size`, `checksum`, `upload_status` (`'local_only' | 'pending_upload' | 'uploaded' | 'failed'`), `created_at`, `updated_at`.
 
+- **`business_invoices`** *(v6, khusus ruang `business`)*: `id` (PK), `workspace_id` (FK), `kind` (`'receivable' | 'payable'`), `counterparty_name`, `total_amount` (`INTEGER > 0`), `paid_amount` (`INTEGER >= 0`), `issue_date`, `due_date`, `status` (`'unpaid' | 'partial' | 'paid' | 'cancelled'`), `category_id`, `note`, `created_at`, `updated_at`, `revision`, `origin_device_id`, `deleted_at`.
+- **`business_cash_closes`** *(v7, khusus ruang `business`)*: `id` (PK), `workspace_id` (FK), `account_id` (FK), `close_date`, `expected_balance` (`INTEGER`), `actual_balance` (`INTEGER`), `discrepancy` (`INTEGER`), `adjustment_tx_id` (FK opsional), `note`, `closed_by_user_id`, `created_at`, `updated_at`, `revision`, `origin_device_id`, `deleted_at`.
+
 ### Sinkronisasi, Konflik & Audit
-- **`sync_queue_v2`**: `id` (event UUID PK), `workspace_id`, `entity_type`, `entity_id`, `operation` (`'upsert' | 'delete'`), `revision`, `payload_json`, `created_at`, `attempt_count`, `next_attempt_at`, `status` (`'pending' | 'processing' | 'completed' | 'failed' | 'conflict'`), `last_error_code`.
+- **`sync_queue_v2`**: `id` (event UUID PK), `workspace_id`, `entity_type`, `entity_id`, `operation` (`'upsert' | 'delete'`), `revision`, `base_revision`, `payload_json`, `created_at`, `attempt_count`, `next_attempt_at`, `status` (`'pending' | 'processing' | 'completed' | 'failed' | 'conflict'`), `last_error_code`.
+- **`sync_applied_events`**: `event_id` (PK), `workspace_id`, `applied_at` (pencatatan event idempotensi agar event yang sama tidak diterapkan ulang).
 - **`sync_metadata`**: `id` (PK), `workspace_id`, `provider`, `last_pulled_cursor`, `last_success_at`, `last_attempt_at`, `status`, `updated_at`.
 - **`sync_conflicts`**: `id` (PK), `workspace_id`, `entity_type`, `entity_id`, `base_revision`, `local_revision`, `remote_revision`, `local_payload_json`, `remote_payload_json`, `detected_at`, `resolution` (`'keep_local' | 'accept_remote' | 'merged' | NULL`), `resolved_at`.
 - **`audit_logs`**: `id` (PK), `workspace_id`, `actor_user_id`, `device_id`, `action`, `entity_type`, `entity_id`, `created_at`.

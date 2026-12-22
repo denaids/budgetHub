@@ -1,7 +1,9 @@
 import {
   calculateAccountBalances,
+  calculateBusinessPnL,
   calculatePeriodCashflow,
   type AccountBalanceSummary,
+  type BusinessPnLSummary,
   type ConsolidatedLocalOverview,
   type PeriodCashflowSummary,
   type Workspace,
@@ -55,6 +57,7 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
   const [loading, setLoading] = useState(true);
 
   const [cashflow, setCashflow] = useState<PeriodCashflowSummary | null>(null);
+  const [businessPnL, setBusinessPnL] = useState<BusinessPnLSummary | null>(null);
   const [consolidated, setConsolidated] = useState<ConsolidatedLocalOverview | null>(null);
   const [categoryBreakdown, setCategoryBreakdown] = useState<
     Array<{ id: string; name: string; amount: number; pct: number }>
@@ -78,6 +81,11 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
       const { startDate, endDate } = getMonthDateBounds(year, month);
       const cf = calculatePeriodCashflow(allTxs, startDate, endDate);
       setCashflow(cf);
+      setBusinessPnL(
+        workspace.type === "business"
+          ? calculateBusinessPnL({ transactions: allTxs, categories, startDate, endDate })
+          : null
+      );
 
       setAccountSummary(calculateAccountBalances(accounts, allTxs));
 
@@ -124,7 +132,7 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
     } finally {
       setLoading(false);
     }
-  }, [workspace.id, year, month]);
+  }, [workspace.id, workspace.type, year, month]);
 
   useEffect(() => {
     loadReports();
@@ -166,6 +174,81 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
         </View>
       ) : (
         <>
+          {/* Business Profit & Loss (P&L) when active workspace is Business */}
+          {workspace.type === "business" && businessPnL && (
+            <View style={[styles.card, { borderColor: "#FDE68A", backgroundColor: "#FFFBEB" }]}>
+              <Text style={[styles.sectionTitle, { color: "#92400E" }]}>
+                Laporan Laba Rugi (P&L) — {workspace.name}
+              </Text>
+              <View style={styles.rowBetween}>
+                <Text style={styles.catName}>Omzet / Pendapatan Usaha</Text>
+                <Text style={[styles.catVal, { color: "#15803D" }]}>
+                  {formatRp(businessPnL.revenue)}
+                </Text>
+              </View>
+              <View style={styles.rowBetween}>
+                <Text style={styles.catName}>HPP / Biaya Pokok</Text>
+                <Text style={[styles.catVal, { color: "#DC2626" }]}>
+                  -{formatRp(businessPnL.cogs)}
+                </Text>
+              </View>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.catName, { fontWeight: "700" }]}>
+                  Laba Kotor ({businessPnL.gross_margin_pct}%)
+                </Text>
+                <Text
+                  style={[
+                    styles.catVal,
+                    { color: businessPnL.gross_profit >= 0 ? "#0F766E" : "#DC2626" },
+                  ]}
+                >
+                  {formatRp(businessPnL.gross_profit)}
+                </Text>
+              </View>
+              <View style={styles.rowBetween}>
+                <Text style={styles.catName}>Biaya Operasional (OPEX)</Text>
+                <Text style={[styles.catVal, { color: "#DC2626" }]}>
+                  -{formatRp(businessPnL.opex)}
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.rowBetween,
+                  { borderTopWidth: 1, borderTopColor: "#FDE68A", paddingTop: 6, marginTop: 4 },
+                ]}
+              >
+                <Text style={[styles.catName, { fontWeight: "700", fontSize: 14 }]}>
+                  Laba Bersih ({businessPnL.net_margin_pct}%)
+                </Text>
+                <Text
+                  style={[
+                    styles.val,
+                    { color: businessPnL.net_profit >= 0 ? "#15803D" : "#DC2626" },
+                  ]}
+                >
+                  {formatRp(businessPnL.net_profit)}
+                </Text>
+              </View>
+              <View style={[styles.row, { marginTop: 10 }]}>
+                <View style={[styles.box, { backgroundColor: colors.white }]}>
+                  <Text style={styles.label}>Setor Modal</Text>
+                  <Text style={[styles.catVal, { color: "#0F766E" }]}>
+                    {formatRp(businessPnL.capital_in)}
+                  </Text>
+                </View>
+                <View style={[styles.box, { backgroundColor: colors.white }]}>
+                  <Text style={styles.label}>Tarik Prive</Text>
+                  <Text style={[styles.catVal, { color: "#B45309" }]}>
+                    {formatRp(businessPnL.prive_out)}
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.sub}>
+                *Setor Modal & Tarik Prive dicatat di arus ekuitas sehingga tidak memengaruhi Omzet maupun Laba Bersih.
+              </Text>
+            </View>
+          )}
+
           {/* Consolidated Personal + Family Wealth & Deduplicated Cashflow (Device Local) */}
           {consolidated && (
             <View style={[styles.card, { borderColor: "#99F6E4", backgroundColor: "#F0FDFA" }]}>

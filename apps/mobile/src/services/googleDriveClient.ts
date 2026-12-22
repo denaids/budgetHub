@@ -74,6 +74,31 @@ export async function createRootBudgetFolderMobile(
   return folderId;
 }
 
+/**
+ * Shares a Drive item (spreadsheet or folder) with a family member as writer.
+ * Works with `drive.file` for items created by this app.
+ */
+export async function shareDriveItemWithMemberMobile(
+  fileId: string,
+  email: string
+): Promise<void> {
+  const token = await getValidGoogleAccessToken();
+  const res = await fetch(
+    `${DRIVE_API_BASE}/${encodeURIComponent(fileId)}/permissions?sendNotificationEmail=false&supportsAllDrives=true`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ type: "user", role: "writer", emailAddress: email.trim() }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`Gagal membagikan akses Drive (${res.status}). Pastikan Anda pemilik file.`);
+  }
+}
+
 export async function uploadReceiptEvidenceMobile(params: {
   localUri: string;
   mimeType: string;

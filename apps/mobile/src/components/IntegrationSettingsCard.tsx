@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   StyleSheet,
+  Share,
   Switch,
   Text,
   TextInput,
@@ -21,7 +22,13 @@ import {
   getGoogleRedirectUri,
   signOutGoogle,
 } from "../services/googleAuthMobile";
-import { createRootBudgetFolderMobile } from "../services/googleDriveClient";
+import {
+  createRootBudgetFolderMobile,
+  shareDriveItemWithMemberMobile,
+} from "../services/googleDriveClient";
+import { runHealthCheck, type HealthCheckItem } from "../services/healthCheck";
+import { buildInviteLink, isValidEmail, parseInviteLink } from "../services/inviteLink";
+import { recordInvitedMember } from "../services/inviteActions";
 import {
   getIntegrationConfig,
   saveIntegrationConfig,
@@ -51,6 +58,9 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
   const [backendApiUrl, setBackendApiUrl] = useState("");
   const [backendApiSecret, setBackendApiSecret] = useState("");
 
+  const [health, setHealth] = useState<HealthCheckItem[] | null>(null);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [joinLink, setJoinLink] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -199,6 +209,76 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
     }
   };
 
+  const handleHealthCheck = async () => {
+    setBusy(true);
+    try {
+      setHealth(await runHealthCheck());
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInviteMember = async () => {
+    if (!isValidEmail(inviteEmail)) {
+      setFeedback("Email anggota tidak valid.");
+      return;
+    }
+    if (!googleSheetId.trim()) {
+      setFeedback("Buat atau isi Spreadsheet Keluarga terlebih dahulu.");
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await shareDriveItemWithMemberMobile(googleSheetId.trim(), inviteEmail);
+      await recordInvitedMember(inviteEmail);
+      if (googleDriveFolderId.trim()) {
+        await shareDriveItemWithMemberMobile(googleDriveFolderId.trim(), inviteEmail);
+      }
+      const link = buildInviteLink({
+        sheetId: googleSheetId.trim(),
+        folderId: googleDriveFolderId.trim(),
+        workspaceId: FAMILY_WORKSPACE_ID,
+      });
+      setInviteEmail("");
+      setFeedback(`Akses dibagikan. Kirim tautan undangan ke anggota.`);
+      await Share.share({ message: `Gabung Budget-Hub Keluarga: ${link}` });
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Gagal mengundang anggota.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleJoinByLink = async () => {
+    const invite = parseInviteLink(joinLink.replace(/^[\s\S]*?(budgethub:\/\/join\?\S+)[\s\S]*$/, "$1"));
+    if (!invite) {
+      setFeedback("Tautan undangan tidak valid.");
+      return;
+    }
+    setBusy(true);
+    try {
+      // Non-personal (family) accounts use full Drive scope to access the owner's shared folder.
+      await saveIntegrationConfig({
+        googleSheetId: invite.sheetId,
+        googleDriveFolderId: invite.folderId,
+        useFullDriveScope: true,
+      });
+      setGoogleSheetId(invite.sheetId);
+      setGoogleDriveFolderId(invite.folderId);
+      setUseFullDriveScope(true);
+      setJoinLink("");
+      onConfigChanged?.();
+      setFeedback(
+        "Undangan diterapkan. Login/\"Izin Ulang\" Google dengan akun yang diundang agar scope Drive penuh aktif."
+      );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Gagal menerapkan undangan.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <View style={styles.card}>
       <Text style={styles.cardTitle}>Akun Google, Gemini AI (BYOK) & Privasi</Text>
@@ -240,6 +320,8 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
 
       {mode === "standalone" ? (
         <>
+          {process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID?.trim() ? null : (
+            <>
           <Text style={styles.label}>Google OAuth Native Client ID (PKCE, Tanpa Client Secret)</Text>
           <TextInput
             style={styles.input}
@@ -249,6 +331,8 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
             placeholderTextColor="#94A3B8"
             autoCapitalize="none"
           />
+            </>
+          )}
 
           <View style={styles.switchRow}>
             <View style={{ flex: 1 }}>
@@ -336,6 +420,37 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
             </TouchableOpacity>
           </View>
 
+          <Text style={styles.label}>Undang Anggota (email Google)</Text>
+          <View style={styles.row}>
+            <TextInput
+              style={[styles.input, { flex: 1 }]}
+              value={inviteEmail}
+              onChangeText={setInviteEmail}
+              placeholder="anggota@gmail.com"
+              placeholderTextColor="#94A3B8"
+              autoCapitalize="none"
+              keyboardType="email-address"
+            />
+            <TouchableOpacity style={styles.actionSideBtn} onPress={handleInviteMember} disabled={busy}>
+              <Text style={styles.actionSideText}>Bagikan</Text>
+            </TouchableOpacity>
+          </View>
+
+          <Text style={styles.label}>Gabung via Tautan Undangan</Text>
+          <View style={styles.row}>
+            <TextInput
+              style={[styles.input, { flex: 1 }]}
+              value={joinLink}
+              onChangeText={setJoinLink}
+              placeholder="budgethub://join?..."
+              placeholderTextColor="#94A3B8"
+              autoCapitalize="none"
+            />
+            <TouchableOpacity style={styles.actionSideBtn} onPress={handleJoinByLink} disabled={busy}>
+              <Text style={styles.actionSideText}>Gabung</Text>
+            </TouchableOpacity>
+          </View>
+
           <View style={styles.switchRow}>
             <View style={{ flex: 1 }}>
               <Text style={styles.switchTitle}>Upload Foto Struk ke Google Drive</Text>
@@ -416,6 +531,16 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
           <Text style={styles.primaryBtnText}>Simpan Pengaturan</Text>
         )}
       </TouchableOpacity>
+
+      <TouchableOpacity style={styles.actionSideBtn} onPress={handleHealthCheck} disabled={busy}>
+        <Text style={styles.actionSideText}>Cek Kesiapan Setup</Text>
+      </TouchableOpacity>
+      {health?.map((h) => (
+        <Text key={h.id} style={styles.hintSmall}>
+          {h.skipped ? "➖" : h.ok ? "✅" : "❌"} {h.label}
+          {h.hint ? ` — ${h.hint}` : ""}
+        </Text>
+      ))}
 
       {feedback && <Text style={styles.feedback}>{feedback}</Text>}
     </View>

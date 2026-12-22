@@ -13,6 +13,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Modal,
+  Linking,
   ScrollView,
   StyleSheet,
   Text,
@@ -24,6 +25,9 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { BrandLogo } from "./src/components/BrandLogo";
 import { FeatureIcon, type FeatureIconName } from "./src/components/FeatureIcon";
+import { FamilySetupWizard } from "./src/components/FamilySetupWizard";
+import { applyFamilyInvite } from "./src/services/inviteActions";
+import { parseInviteLink } from "./src/services/inviteLink";
 import { TransactionComposerModal } from "./src/components/TransactionComposerModal";
 import { getDatabase, getSyncMeta, setSyncMeta } from "./src/db/database";
 import {
@@ -97,6 +101,7 @@ export default function App() {
 
   // Onboarding
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [onboardStep, setOnboardStep] = useState<"welcome" | "family">("welcome");
 
   // Multi-Workspace state
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -156,6 +161,22 @@ export default function App() {
       setDbReady(true);
     })();
   }, [refreshAppState]);
+
+  useEffect(() => {
+    if (!dbReady) return;
+    const handleUrl = async (url: string | null | undefined) => {
+      const invite = url ? parseInviteLink(url) : null;
+      if (!invite) return;
+      await applyFamilyInvite(invite);
+      setOnboardStep("family");
+      setShowOnboarding(true);
+    };
+    Linking.getInitialURL().then(handleUrl).catch(() => {});
+    const sub = Linking.addEventListener("url", (e) => {
+      handleUrl(e.url).catch(() => {});
+    });
+    return () => sub.remove();
+  }, [dbReady]);
 
   useEffect(() => {
     if (dbReady && fontsLoaded) {
@@ -238,6 +259,7 @@ export default function App() {
     await setSyncMeta("onboarding_v2_completed", "true");
     await handleSwitchWorkspace(targetWorkspaceId);
     setShowOnboarding(false);
+    setOnboardStep("welcome");
     if (goSettings) {
       setActiveScreen("settings");
     }
@@ -502,6 +524,17 @@ export default function App() {
         {/* First-Run Onboarding Modal */}
         <Modal visible={showOnboarding} transparent animationType="fade">
           <View style={styles.onboardBackdrop}>
+            {onboardStep === "family" ? (
+              <View style={[styles.onboardCard, { maxHeight: "90%" }]}>
+                <Text style={styles.onboardTitle}>Setup Workspace Keluarga</Text>
+                <ScrollView>
+                  <FamilySetupWizard
+                    onDone={() => completeOnboarding(FAMILY_WORKSPACE_ID, false)}
+                    onBack={() => setOnboardStep("welcome")}
+                  />
+                </ScrollView>
+              </View>
+            ) : (
             <View style={styles.onboardCard}>
               <BrandLogo height={48} />
               <Text style={styles.onboardTitle}>Selamat Datang di Budget-Hub Family</Text>
@@ -520,13 +553,14 @@ export default function App() {
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.onboardSecondaryBtn}
-                onPress={() => completeOnboarding(FAMILY_WORKSPACE_ID, true)}
+                onPress={() => setOnboardStep("family")}
               >
                 <Text style={styles.onboardSecondaryText}>
                   Hubungkan Akun Google & Workspace Keluarga
                 </Text>
               </TouchableOpacity>
             </View>
+            )}
           </View>
         </Modal>
       </SafeAreaView>

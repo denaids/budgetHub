@@ -1,6 +1,11 @@
 import {
   AccountSchema,
+  BUSINESS_CAPITAL_IN_TAG,
+  BUSINESS_EQUITY_GROUP,
+  BUSINESS_PRIVE_OUT_TAG,
   BudgetLineSchema,
+  BusinessCashCloseSchema,
+  BusinessInvoiceSchema,
   MonthlyBudgetSchema,
   PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
   PERSONAL_TO_FAMILY_SHARED_TAG,
@@ -14,6 +19,7 @@ import {
   WorkspaceMemberSchema,
   WorkspaceSchema,
   calculateAccountBalances,
+  calculateCashDiscrepancy,
   calculateCategoryBudgetProgress,
   calculateConsolidatedOverview,
   calculatePeriodCashflow,
@@ -24,6 +30,9 @@ import {
   type AccountBalanceSummary,
   type AccountType,
   type BudgetLine,
+  type BusinessCashClose,
+  type BusinessInvoice,
+  type BusinessInvoiceKind,
   type CategoryBudgetProgressItem,
   type ConsolidatedLocalOverview,
   type MonthlyBudget,
@@ -2329,5 +2338,770 @@ export async function setWorkspaceSpreadsheet(
       workspaceId,
     ]);
     await enqueueWorkspaceDirectoryEventInTx(workspaceId, now);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 9. Personal <-> Business Equity Bridge (Setor Modal & Tarik Prive)
+// ---------------------------------------------------------------------------
+
+async function ensureBridgeCategoryInTx(params: {
+  categoryId: string;
+  workspaceId: string;
+  workspaceType: Workspace["type"];
+  groupName: string;
+  name: string;
+  type: "income" | "expense";
+  icon: string;
+  deviceId: string;
+  now: string;
+}): Promise<void> {
+  const db = await getDatabase();
+  const existing = await db.getFirstAsync<{ id: string }>(
+    "SELECT id FROM categories WHERE id = ?",
+    [params.categoryId]
+  );
+  if (existing) return;
+
+  const cat = V2CategorySchema.parse({
+    id: params.categoryId,
+    workspace_id: params.workspaceId,
+    group_name: params.groupName,
+    name: params.name,
+    type: params.type,
+    parent_id: null,
+    icon: params.icon,
+    color: null,
+    is_system: true,
+    is_archived: false,
+    created_at: params.now,
+    updated_at: params.now,
+    revision: 1,
+    origin_device_id: params.deviceId,
+    deleted_at: null,
+  });
+
+  await db.runAsync(
+    `INSERT INTO categories (
+      id, workspace_id, group_name, name, type, parent_id, icon, color,
+      is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+    ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 1, 0, ?, ?, 1, ?, NULL)`,
+    [
+      cat.id,
+      cat.workspace_id,
+      cat.group_name,
+      cat.name,
+      cat.type,
+      cat.icon,
+      params.now,
+      params.now,
+      params.deviceId,
+    ]
+  );
+
+  if (shouldEnqueueForWorkspace(params.workspaceType)) {
+    await enqueueFamilySyncEventInTx({
+      workspaceId: params.workspaceId,
+      workspaceType: params.workspaceType,
+      entityType: "category",
+      entityId: cat.id,
+      operation: "upsert",
+      revision: 1,
+      baseRevision: 0,
+      payload: cat,
+      now: params.now,
+    });
+  }
+}
+
+async function transferPersonalBusinessEquity(params: {
+  mode: "capital_in" | "prive_out";
+  businessWorkspaceId: string;
+  personalAccountId: string;
+  businessAccountId: string;
+  amount: number;
+  transactionDate: string;
+  note?: string;
+}): Promise<{ personalTxId: string; businessTxId: string }> {
+  const intAmount = toIntegerRupiah(params.amount);
+  if (intAmount <= 0) {
+    throw new Error("Nominal harus lebih dari 0.");
+  }
+
+  const bizWs = await getWorkspaceById(params.businessWorkspaceId);
+  if (bizWs.type !== "business" || bizWs.deleted_at) {
+    throw new Error("Workspace tujuan/asal harus berupa Ruang Usaha yang aktif.");
+  }
+
+  const db = await getDatabase();
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const isCapitalIn = params.mode === "capital_in";
+  const tag = isCapitalIn ? BUSINESS_CAPITAL_IN_TAG : BUSINESS_PRIVE_OUT_TAG;
+  const defaultNote = isCapitalIn
+    ? `Setor Modal ke ${bizWs.name}`
+    : `Tarik Prive dari ${bizWs.name}`;
+  const cleanNote = (params.note ?? "").trim() || defaultNote;
+
+  const personalCatId = isCapitalIn
+    ? `${PERSONAL_WORKSPACE_ID}-CAT-BIZ-MODAL-OUT`
+    : `${PERSONAL_WORKSPACE_ID}-CAT-BIZ-PRIVE-IN`;
+  const businessCatId = isCapitalIn
+    ? `${bizWs.id}-CAT-BIZ-MODAL`
+    : `${bizWs.id}-CAT-BIZ-PRIVE`;
+
+  const personalTxId = generateUuid();
+  const businessTxId = generateUuid();
+
+  await db.withTransactionAsync(async () => {
+    await ensureBridgeCategoryInTx({
+      categoryId: personalCatId,
+      workspaceId: PERSONAL_WORKSPACE_ID,
+      workspaceType: "personal",
+      groupName: "Usaha & Investasi",
+      name: isCapitalIn ? "Setor Modal Usaha" : "Tarik Prive / Profit Usaha",
+      type: isCapitalIn ? "expense" : "income",
+      icon: isCapitalIn ? "briefcase" : "trending-up",
+      deviceId,
+      now,
+    });
+
+    await ensureBridgeCategoryInTx({
+      categoryId: businessCatId,
+      workspaceId: bizWs.id,
+      workspaceType: "business",
+      groupName: BUSINESS_EQUITY_GROUP,
+      name: isCapitalIn ? "Setor Modal Pemilik" : "Prive / Penarikan Pemilik",
+      type: isCapitalIn ? "income" : "expense",
+      icon: isCapitalIn ? "wallet" : "arrow-up-right",
+      deviceId,
+      now,
+    });
+
+    // Personal leg: strictly local (NEVER enqueued to sync)
+    const personalTx = V2TransactionSchema.parse({
+      id: personalTxId,
+      workspace_id: PERSONAL_WORKSPACE_ID,
+      type: isCapitalIn ? "expense" : "income",
+      account_id: params.personalAccountId,
+      destination_account_id: null,
+      category_id: personalCatId,
+      savings_goal_id: null,
+      amount: intAmount,
+      transaction_date: params.transactionDate,
+      merchant: bizWs.name,
+      note: `${cleanNote} ${tag}`,
+      payment_method: "TRANSFER",
+      payer_user_id: user.id,
+      beneficiary_user_id: null,
+      source: "manual",
+      status: "posted",
+      created_by_user_id: user.id,
+      created_at: now,
+      updated_at: now,
+      revision: 1,
+      origin_device_id: deviceId,
+      deleted_at: null,
+    });
+
+    // Business leg: enqueued to Business Google Sheets ChangeLog
+    const businessTx = V2TransactionSchema.parse({
+      id: businessTxId,
+      workspace_id: bizWs.id,
+      type: isCapitalIn ? "income" : "expense",
+      account_id: params.businessAccountId,
+      destination_account_id: null,
+      category_id: businessCatId,
+      savings_goal_id: null,
+      amount: intAmount,
+      transaction_date: params.transactionDate,
+      merchant: user.display_name || "Pemilik Usaha",
+      note: `${cleanNote} ${tag}`,
+      payment_method: "TRANSFER",
+      payer_user_id: user.id,
+      beneficiary_user_id: null,
+      source: "manual",
+      status: "posted",
+      created_by_user_id: user.id,
+      created_at: now,
+      updated_at: now,
+      revision: 1,
+      origin_device_id: deviceId,
+      deleted_at: null,
+    });
+
+    for (const tx of [personalTx, businessTx]) {
+      await db.runAsync(
+        `INSERT INTO transactions (
+          id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
+          amount, transaction_date, merchant, note, payment_method,
+          payer_user_id, beneficiary_user_id, source, status,
+          created_by_user_id, created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        [
+          tx.id,
+          tx.workspace_id,
+          tx.type,
+          tx.account_id,
+          tx.category_id,
+          tx.amount,
+          tx.transaction_date,
+          tx.merchant,
+          tx.note,
+          tx.payment_method,
+          tx.payer_user_id,
+          tx.source,
+          tx.status,
+          tx.created_by_user_id,
+          tx.created_at,
+          tx.updated_at,
+          tx.revision,
+          tx.origin_device_id,
+        ]
+      );
+    }
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: bizWs.id,
+      workspaceType: "business",
+      entityType: "transaction",
+      entityId: businessTx.id,
+      operation: "upsert",
+      revision: 1,
+      baseRevision: 0,
+      payload: businessTx,
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: PERSONAL_WORKSPACE_ID,
+      actorUserId: user.id,
+      deviceId,
+      action: isCapitalIn
+        ? "bridge.personal_to_business_capital_out"
+        : "bridge.business_to_personal_prive_in",
+      entityType: "transaction",
+      entityId: personalTx.id,
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: bizWs.id,
+      actorUserId: user.id,
+      deviceId,
+      action: isCapitalIn
+        ? "bridge.personal_to_business_capital_in"
+        : "bridge.business_to_personal_prive_out",
+      entityType: "transaction",
+      entityId: businessTx.id,
+      now,
+    });
+  });
+
+  return { personalTxId, businessTxId };
+}
+
+/** Atomically injects owner capital from a Personal account into a Business account. */
+export async function injectCapitalPersonalToBusiness(params: {
+  businessWorkspaceId: string;
+  personalAccountId: string;
+  businessAccountId: string;
+  amount: number;
+  transactionDate: string;
+  note?: string;
+}): Promise<{ personalTxId: string; businessTxId: string }> {
+  return transferPersonalBusinessEquity({ ...params, mode: "capital_in" });
+}
+
+/** Atomically withdraws owner draw (Prive) from a Business account into a Personal account. */
+export async function withdrawPriveBusinessToPersonal(params: {
+  businessWorkspaceId: string;
+  personalAccountId: string;
+  businessAccountId: string;
+  amount: number;
+  transactionDate: string;
+  note?: string;
+}): Promise<{ personalTxId: string; businessTxId: string }> {
+  return transferPersonalBusinessEquity({ ...params, mode: "prive_out" });
+}
+
+// ---------------------------------------------------------------------------
+// 10. Business Receivables (Piutang) & Payables (Hutang) — Tempo & Pelunasan
+// ---------------------------------------------------------------------------
+
+export async function listBusinessInvoices(
+  workspaceId: string
+): Promise<BusinessInvoice[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<BusinessInvoice>(
+    `SELECT * FROM business_invoices
+     WHERE workspace_id = ? AND deleted_at IS NULL
+     ORDER BY
+       CASE WHEN status IN ('unpaid', 'partial') THEN 0 ELSE 1 END ASC,
+       due_date ASC,
+       created_at DESC`,
+    [workspaceId]
+  );
+  return rows.map((r) =>
+    BusinessInvoiceSchema.parse({
+      ...r,
+      total_amount: toIntegerRupiah(r.total_amount),
+      paid_amount: toIntegerRupiah(r.paid_amount),
+    })
+  );
+}
+
+export async function saveBusinessInvoice(params: {
+  workspaceId: string;
+  kind: BusinessInvoiceKind;
+  counterpartyName: string;
+  totalAmount: number;
+  issueDate: string;
+  dueDate: string;
+  categoryId?: string | null;
+  note?: string;
+}): Promise<BusinessInvoice> {
+  const ws = await getWorkspaceById(params.workspaceId);
+  if (ws.type !== "business" || ws.deleted_at) {
+    throw new Error("Piutang & Hutang hanya tersedia pada Ruang Usaha aktif.");
+  }
+
+  const cleanName = params.counterpartyName.trim();
+  if (!cleanName) {
+    throw new Error("Nama pelanggan / supplier wajib diisi.");
+  }
+
+  const intTotal = toIntegerRupiah(params.totalAmount);
+  if (intTotal <= 0) {
+    throw new Error("Nominal tagihan harus lebih dari 0.");
+  }
+
+  const db = await getDatabase();
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+  const id = generateUuid();
+
+  const invoice = BusinessInvoiceSchema.parse({
+    id,
+    workspace_id: params.workspaceId,
+    kind: params.kind,
+    counterparty_name: cleanName,
+    total_amount: intTotal,
+    paid_amount: 0,
+    issue_date: params.issueDate,
+    due_date: params.dueDate,
+    status: "unpaid",
+    category_id: params.categoryId ?? null,
+    note: (params.note ?? "").trim(),
+    created_at: now,
+    updated_at: now,
+    revision: 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT INTO business_invoices (
+        id, workspace_id, kind, counterparty_name, total_amount, paid_amount,
+        issue_date, due_date, status, category_id, note,
+        created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'unpaid', ?, ?, ?, ?, 1, ?, NULL)`,
+      [
+        invoice.id,
+        invoice.workspace_id,
+        invoice.kind,
+        invoice.counterparty_name,
+        invoice.total_amount,
+        invoice.issue_date,
+        invoice.due_date,
+        invoice.category_id,
+        invoice.note,
+        invoice.created_at,
+        invoice.updated_at,
+        invoice.origin_device_id,
+      ]
+    );
+
+    await appendAuditLogInTx({
+      workspaceId: params.workspaceId,
+      actorUserId: user.id,
+      deviceId,
+      action: `business_invoice.create_${invoice.kind}`,
+      entityType: "business_invoice",
+      entityId: invoice.id,
+      now,
+    });
+  });
+
+  return invoice;
+}
+
+/**
+ * Atomically settles (partially or fully) a business invoice and posts the resulting
+ * cashflow transaction (`income` for receivable, `expense` for payable) on the chosen account.
+ */
+export async function settleBusinessInvoice(params: {
+  invoiceId: string;
+  accountId: string;
+  categoryId: string;
+  amount: number;
+  settlementDate: string;
+  paymentMethod?: string;
+  note?: string;
+}): Promise<{ invoice: BusinessInvoice; transactionId: string }> {
+  const payAmount = toIntegerRupiah(params.amount);
+  if (payAmount <= 0) {
+    throw new Error("Nominal pembayaran harus lebih dari 0.");
+  }
+
+  const db = await getDatabase();
+  const raw = await db.getFirstAsync<BusinessInvoice>(
+    "SELECT * FROM business_invoices WHERE id = ? AND deleted_at IS NULL",
+    [params.invoiceId]
+  );
+  if (!raw) {
+    throw new Error("Tagihan tidak ditemukan.");
+  }
+
+  const current = BusinessInvoiceSchema.parse({
+    ...raw,
+    total_amount: toIntegerRupiah(raw.total_amount),
+    paid_amount: toIntegerRupiah(raw.paid_amount),
+  });
+  if (current.status === "paid" || current.status === "cancelled") {
+    throw new Error("Tagihan ini sudah lunas atau dibatalkan.");
+  }
+
+  const remaining = current.total_amount - current.paid_amount;
+  if (payAmount > remaining) {
+    throw new Error(`Nominal pembayaran melebihi sisa tagihan (Rp ${remaining.toLocaleString("id-ID")}).`);
+  }
+
+  const ws = await getWorkspaceById(current.workspace_id);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const newPaid = current.paid_amount + payAmount;
+  const newStatus: BusinessInvoice["status"] =
+    newPaid >= current.total_amount ? "paid" : "partial";
+  const txType = current.kind === "receivable" ? "income" : "expense";
+  const txId = generateUuid();
+  const txNote =
+    (params.note ?? "").trim() ||
+    `${current.kind === "receivable" ? "Pelunasan Piutang" : "Pembayaran Hutang"} - ${current.counterparty_name}`;
+
+  const tx = V2TransactionSchema.parse({
+    id: txId,
+    workspace_id: current.workspace_id,
+    type: txType,
+    account_id: params.accountId,
+    destination_account_id: null,
+    category_id: params.categoryId,
+    savings_goal_id: null,
+    amount: payAmount,
+    transaction_date: params.settlementDate,
+    merchant: current.counterparty_name,
+    note: txNote,
+    payment_method: params.paymentMethod ?? "TRANSFER",
+    payer_user_id: user.id,
+    beneficiary_user_id: null,
+    source: "manual",
+    status: "posted",
+    created_by_user_id: user.id,
+    created_at: now,
+    updated_at: now,
+    revision: 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT INTO transactions (
+        id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
+        amount, transaction_date, merchant, note, payment_method,
+        payer_user_id, beneficiary_user_id, source, status,
+        created_by_user_id, created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        tx.id,
+        tx.workspace_id,
+        tx.type,
+        tx.account_id,
+        tx.category_id,
+        tx.amount,
+        tx.transaction_date,
+        tx.merchant,
+        tx.note,
+        tx.payment_method,
+        tx.payer_user_id,
+        tx.source,
+        tx.status,
+        tx.created_by_user_id,
+        tx.created_at,
+        tx.updated_at,
+        tx.revision,
+        tx.origin_device_id,
+      ]
+    );
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "transaction",
+      entityId: tx.id,
+      operation: "upsert",
+      revision: 1,
+      baseRevision: 0,
+      payload: tx,
+      now,
+    });
+
+    await db.runAsync(
+      `UPDATE business_invoices
+       SET paid_amount = ?, status = ?, updated_at = ?, revision = ?
+       WHERE id = ?`,
+      [newPaid, newStatus, now, current.revision + 1, current.id]
+    );
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: `business_invoice.settle_${current.kind}`,
+      entityType: "business_invoice",
+      entityId: current.id,
+      now,
+    });
+  });
+
+  return {
+    invoice: {
+      ...current,
+      paid_amount: newPaid,
+      status: newStatus,
+      updated_at: now,
+      revision: current.revision + 1,
+    },
+    transactionId: tx.id,
+  };
+}
+
+export async function softDeleteBusinessInvoice(invoiceId: string): Promise<void> {
+  const db = await getDatabase();
+  const now = new Date().toISOString();
+  await db.runAsync(
+    "UPDATE business_invoices SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND deleted_at IS NULL",
+    [now, now, invoiceId]
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Business Daily Cash Close & Reconciliation (Tutup Kasir Harian)
+// ---------------------------------------------------------------------------
+
+export async function listBusinessCashCloses(
+  workspaceId: string
+): Promise<BusinessCashClose[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<BusinessCashClose>(
+    `SELECT * FROM business_cash_closes
+     WHERE workspace_id = ? AND deleted_at IS NULL
+     ORDER BY close_date DESC, created_at DESC
+     LIMIT 30`,
+    [workspaceId]
+  );
+  return rows.map((r) =>
+    BusinessCashCloseSchema.parse({
+      ...r,
+      expected_balance: toIntegerRupiah(r.expected_balance),
+      actual_balance: toIntegerRupiah(r.actual_balance),
+      discrepancy: toIntegerRupiah(r.discrepancy),
+    })
+  );
+}
+
+/**
+ * Records a daily cash-register / settlement reconciliation for a business account.
+ * Optionally posts an atomic adjustment transaction (`income` on surplus, `expense` on shortage)
+ * so the ledger balance matches physical/settlement reality.
+ */
+export async function recordBusinessCashClose(params: {
+  workspaceId: string;
+  accountId: string;
+  closeDate: string;
+  actualBalance: number;
+  autoAdjustDiscrepancy?: boolean;
+  note?: string;
+}): Promise<BusinessCashClose> {
+  const ws = await getWorkspaceById(params.workspaceId);
+  if (ws.type !== "business" || ws.deleted_at) {
+    throw new Error("Tutup Kasir hanya tersedia pada Ruang Usaha aktif.");
+  }
+
+  const actualInt = toIntegerRupiah(params.actualBalance);
+  const db = await getDatabase();
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const [accounts, postedTxs] = await Promise.all([
+    listAccounts(ws.id, true),
+    listV2Transactions({ workspaceId: ws.id, status: "posted" }),
+  ]);
+  const targetAcc = accounts.find((a) => a.id === params.accountId);
+  if (!targetAcc) {
+    throw new Error("Akun kas usaha tidak ditemukan.");
+  }
+
+  const balances = calculateAccountBalances([targetAcc], postedTxs);
+  const expectedInt = balances[0]?.current_balance ?? targetAcc.opening_balance;
+  const diff = calculateCashDiscrepancy(expectedInt, actualInt);
+
+  let adjustmentTxId: string | null = null;
+  const closeId = generateUuid();
+  const cleanNote = (params.note ?? "").trim() || `Tutup Kasir ${targetAcc.name}`;
+
+  await db.withTransactionAsync(async () => {
+    if (params.autoAdjustDiscrepancy && diff.discrepancy !== 0) {
+      const isSurplus = diff.discrepancy > 0;
+      const absDiff = Math.abs(diff.discrepancy);
+      const adjCatId = `${ws.id}-CAT-BIZ-CASH-DIFF-${isSurplus ? "IN" : "OUT"}`;
+
+      await ensureBridgeCategoryInTx({
+        categoryId: adjCatId,
+        workspaceId: ws.id,
+        workspaceType: "business",
+        groupName: isSurplus ? "Pendapatan Usaha" : "Biaya Operasional",
+        name: isSurplus ? "Selisih Lebih Kasir" : "Selisih Kurang Kasir",
+        type: isSurplus ? "income" : "expense",
+        icon: "check-circle",
+        deviceId,
+        now,
+      });
+
+      adjustmentTxId = generateUuid();
+      const adjTx = V2TransactionSchema.parse({
+        id: adjustmentTxId,
+        workspace_id: ws.id,
+        type: isSurplus ? "income" : "expense",
+        account_id: targetAcc.id,
+        destination_account_id: null,
+        category_id: adjCatId,
+        savings_goal_id: null,
+        amount: absDiff,
+        transaction_date: params.closeDate,
+        merchant: "Rekonsiliasi Kasir",
+        note: `${cleanNote} (Selisih ${isSurplus ? "+" : "-"}Rp ${absDiff.toLocaleString("id-ID")})`,
+        payment_method: targetAcc.type === "cash" ? "CASH" : "TRANSFER",
+        payer_user_id: user.id,
+        beneficiary_user_id: null,
+        source: "manual",
+        status: "posted",
+        created_by_user_id: user.id,
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+        origin_device_id: deviceId,
+        deleted_at: null,
+      });
+
+      await db.runAsync(
+        `INSERT INTO transactions (
+          id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
+          amount, transaction_date, merchant, note, payment_method,
+          payer_user_id, beneficiary_user_id, source, status,
+          created_by_user_id, created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        [
+          adjTx.id,
+          adjTx.workspace_id,
+          adjTx.type,
+          adjTx.account_id,
+          adjTx.category_id,
+          adjTx.amount,
+          adjTx.transaction_date,
+          adjTx.merchant,
+          adjTx.note,
+          adjTx.payment_method,
+          adjTx.payer_user_id,
+          adjTx.source,
+          adjTx.status,
+          adjTx.created_by_user_id,
+          adjTx.created_at,
+          adjTx.updated_at,
+          adjTx.revision,
+          adjTx.origin_device_id,
+        ]
+      );
+
+      await enqueueFamilySyncEventInTx({
+        workspaceId: ws.id,
+        workspaceType: ws.type,
+        entityType: "transaction",
+        entityId: adjTx.id,
+        operation: "upsert",
+        revision: 1,
+        baseRevision: 0,
+        payload: adjTx,
+        now,
+      });
+    }
+
+    await db.runAsync(
+      `INSERT INTO business_cash_closes (
+        id, workspace_id, account_id, close_date,
+        expected_balance, actual_balance, discrepancy, adjustment_tx_id,
+        note, closed_by_user_id, created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL)`,
+      [
+        closeId,
+        ws.id,
+        targetAcc.id,
+        params.closeDate,
+        diff.expected_balance,
+        diff.actual_balance,
+        diff.discrepancy,
+        adjustmentTxId,
+        cleanNote,
+        user.id,
+        now,
+        now,
+        deviceId,
+      ]
+    );
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: "business_cash_close.record",
+      entityType: "business_cash_close",
+      entityId: closeId,
+      now,
+    });
+  });
+
+  return BusinessCashCloseSchema.parse({
+    id: closeId,
+    workspace_id: ws.id,
+    account_id: targetAcc.id,
+    close_date: params.closeDate,
+    expected_balance: diff.expected_balance,
+    actual_balance: diff.actual_balance,
+    discrepancy: diff.discrepancy,
+    adjustment_tx_id: adjustmentTxId,
+    note: cleanNote,
+    closed_by_user_id: user.id,
+    created_at: now,
+    updated_at: now,
+    revision: 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
   });
 }

@@ -1,8 +1,13 @@
 import {
+  BUSINESS_ACCOUNTING_SHEET_HEADERS,
+  BUSINESS_ACCOUNTING_SHEET_TABS,
   FAMILY_SHEETS_V2_VERSION,
   FAMILY_SHEET_V2_HEADERS,
   FAMILY_SHEET_V2_TABS,
   SyncEventEnvelopeSchema,
+  buildBusinessCashCloseSheetRows,
+  buildBusinessInvoiceSheetRows,
+  buildBusinessMonthlyPnLRows,
   type SyncEventEnvelope,
 } from "@budget-hub/shared";
 import type {
@@ -470,6 +475,89 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
         }
       );
     }
+
+    if (snapshot.workspaceType === "business") {
+      await this.projectBusinessAccountingTabs(spreadsheetId, snapshot);
+    }
+  }
+
+  private async projectBusinessAccountingTabs(
+    spreadsheetId: string,
+    snapshot: FamilySheetSnapshotProjection
+  ): Promise<void> {
+    const bizTabList = Object.values(BUSINESS_ACCOUNTING_SHEET_TABS);
+    const meta = await sheetsV2Fetch<{
+      sheets?: Array<{ properties?: { title?: string } }>;
+    }>(`/${encodeURIComponent(spreadsheetId)}`);
+    const existingTitles = new Set(
+      (meta.sheets ?? []).map((s) => s.properties?.title ?? "")
+    );
+    const missingBizTabs = bizTabList.filter((t) => !existingTitles.has(t));
+    if (missingBizTabs.length > 0) {
+      await sheetsV2Fetch(`/${encodeURIComponent(spreadsheetId)}:batchUpdate`, {
+        method: "POST",
+        body: JSON.stringify({
+          requests: missingBizTabs.map((title) => ({
+            addSheet: { properties: { title } },
+          })),
+        }),
+      });
+    }
+
+    await sheetsV2Fetch(
+      `/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ranges: bizTabList.map((t) => `${t}!A1:Z`),
+        }),
+      }
+    );
+
+    const pnlRows = buildBusinessMonthlyPnLRows(
+      snapshot.transactions,
+      snapshot.categories
+    );
+    const invoiceRows = buildBusinessInvoiceSheetRows(
+      snapshot.businessInvoices ?? []
+    );
+    const cashCloseRows = buildBusinessCashCloseSheetRows(
+      snapshot.businessCashCloses ?? [],
+      snapshot.accounts
+    );
+
+    await sheetsV2Fetch(
+      `/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          valueInputOption: "RAW",
+          data: [
+            {
+              range: `${BUSINESS_ACCOUNTING_SHEET_TABS.PNL_MONTHLY}!A1`,
+              values: [
+                BUSINESS_ACCOUNTING_SHEET_HEADERS.LabaRugiBulanan,
+                ...pnlRows,
+              ],
+            },
+            {
+              range: `${BUSINESS_ACCOUNTING_SHEET_TABS.INVOICES}!A1`,
+              values: [
+                BUSINESS_ACCOUNTING_SHEET_HEADERS.PiutangHutang,
+                ...invoiceRows,
+              ],
+            },
+            {
+              range: `${BUSINESS_ACCOUNTING_SHEET_TABS.CASH_CLOSES}!A1`,
+              values: [
+                BUSINESS_ACCOUNTING_SHEET_HEADERS.TutupKasir,
+                ...cashCloseRows,
+              ],
+            },
+          ],
+        }),
+      }
+    );
   }
 }
 

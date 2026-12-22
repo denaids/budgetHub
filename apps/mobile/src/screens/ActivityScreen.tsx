@@ -16,6 +16,7 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { BusinessReceiptModal } from "../components/BusinessReceiptModal";
 import { SharePersonalTxToFamilyModal } from "../components/PersonalFamilyBridgeModals";
 import {
   getMonthDateBounds,
@@ -75,6 +76,7 @@ export function ActivityScreen({
   const [categories, setCategories] = useState<V2Category[]>([]);
   const [transactions, setTransactions] = useState<V2TransactionRich[]>([]);
   const [sharingTx, setSharingTx] = useState<V2TransactionRich | null>(null);
+  const [receiptTx, setReceiptTx] = useState<V2TransactionRich | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -361,6 +363,11 @@ export function ActivityScreen({
                       {formatRp(tx.amount)}
                     </Text>
                     <View style={styles.itemActions}>
+                      {workspace.type === "business" && tx.status === "posted" && tx.type !== "transfer" && (
+                        <TouchableOpacity onPress={() => setReceiptTx(tx)}>
+                          <Text style={styles.shareLink}>🧾 Kwitansi</Text>
+                        </TouchableOpacity>
+                      )}
                       {canShareToFamily && !isSharedToFamily && (
                         <TouchableOpacity onPress={() => setSharingTx(tx)}>
                           <Text style={styles.shareLink}>↗ Ke Keluarga</Text>
@@ -392,6 +399,13 @@ export function ActivityScreen({
           loadData();
           onDataChanged();
         }}
+      />
+
+      <BusinessReceiptModal
+        visible={Boolean(receiptTx)}
+        workspace={workspace}
+        transaction={receiptTx}
+        onClose={() => setReceiptTx(null)}
       />
     </View>
   );

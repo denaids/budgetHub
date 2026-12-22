@@ -50,10 +50,11 @@ flowchart LR
 1. **Local-First & Offline-First (`apps/mobile`)**:
    - SQLite di setiap perangkat adalah *source of truth* utama perangkat tersebut. Seluruh fitur pencatatan akun, transaksi (`income`, `expense`, `transfer`), anggaran bulanan, laporan, dan panduan bekerja penuh tanpa internet.
    - Mode default adalah **Standalone** (tanpa ketergantungan VPS/server kustom).
-2. **Multi-Workspace Isolation & Explicit Bridge (`personal` vs `family`)**:
-   - Setiap entitas bisnis memiliki `workspace_id`.
-   - Data workspace **Personal** bersifat privat di perangkat (dan backup terenkripsi milik user), serta **dilarang keras** masuk ke `sync_queue` Family Spreadsheet secara otomatis.
-   - Workspace **Family** bertukar data antar-perangkat melalui satu Google Spreadsheet bersama (`ChangeLog` append-only + tab entitas berversi).
+2. **Multi-Workspace Isolation & Explicit Bridge (`personal`, `family`, `business`)**:
+   - Setiap entitas bisnis memiliki `workspace_id`. Workspace **Personal** dan **Family** bersifat wajib (`is_mandatory = 1`, terkunci oleh trigger SQLite), sedangkan workspace **Business** (*Ruang Usaha*) bersifat dinamis (dapat ditambah, diubah namanya, dan diarsipkan melalui `WorkspaceManagerModal`).
+   - Data workspace **Personal** bersifat privat di perangkat (dan backup terenkripsi milik user), serta **dilarang keras** masuk ke `sync_queue_v2` secara otomatis.
+   - Workspace **Family** bertukar data antar-perangkat melalui satu Google Spreadsheet bersama (`ChangeLog` append-only + tab entitas berversi), termasuk tab direktori `Workspaces` untuk menyebarkan daftar ruang usaha.
+   - Workspace **Business** (*Ruang Usaha*) memiliki akun dan kategori default usaha sendiri (`DEFAULT_BUSINESS_CATEGORIES`), **Laporan Laba Rugi (P&L)** (`calculateBusinessPnL`: Omzet, HPP, Laba Kotor, OPEX, Laba Bersih), jembatan atomik **Setor Modal / Tarik Prive** (`Personal ↔ Business`), pencatatan **Piutang & Hutang Tempo** (`business_invoices`), **Tutup Kasir Harian & Rekonsiliasi Saldo** (`business_cash_closes`), serta generator **Bukti Bayar / Kwitansi** (`BusinessReceiptModal`, ekspor teks & `.html`); ruang usaha dapat dihubungkan ke Google Spreadsheet terpisah per usaha dengan protokol `ChangeLog` yang sama (`shouldEnqueueForWorkspace(type) === true` untuk `family` dan `business`).
    - **Jembatan Eksplisit (`FR-WS-05`)**: Pengguna dapat secara eksplisit melakukan (a) **Setor / Kontribusi Pribadi → Kas Keluarga** (atomik mengurangi akun pribadi secara lokal & mencatat pemasukan iuran di Family), (b) **Catat Talangan / Bagikan Transaksi ke Keluarga** (termasuk dukungan akun `Talangan Anggota` untuk reimburse), serta (c) melihat **Ringkasan Kekayaan Gabungan** (`Pribadi + Keluarga`) yang dihitung murni secara lokal di layar HP sendiri.
 3. **Jalur Komplementer (`apps/api` & Telegram Bot)**:
    - Dipertahankan untuk keluarga yang juga ingin mencatat transaksi cepat via chat/foto grup Telegram 24/7 atau menghubungkan mobile ke `mode: "backend"`.

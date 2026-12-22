@@ -6,9 +6,9 @@ Dokumen ini mendokumentasikan dua generasi skema tab Google Sheets yang didukung
 
 ---
 
-## 1. Skema v2 — Family Workspace Sync (`apps/mobile` Standalone)
+## 1. Skema v2 — Family & Business Workspace Sync (`apps/mobile` Standalone)
 
-Satu file Google Spreadsheet per **Family Workspace** dengan 10 tab berversi:
+Satu file Google Spreadsheet per **Family Workspace** (dan masing-masing **Business Workspace** dinamis yang dihubungkan) dengan **11 tab** berversi (`FAMILY_SHEET_V2_TABS`):
 
 | Tab | Kolom Header | Fungsi |
 | :--- | :--- | :--- |
@@ -23,6 +23,12 @@ Satu file Google Spreadsheet per **Family Workspace** dengan 10 tab berversi:
 | `SavingsGoals` | `id, workspace_id, name, target_amount, current_amount, target_date, linked_account_id, revision, updated_at, deleted_at` | Target tabungan, saldo terkumpul, & due date keluarga |
 | `Workspaces` | `id, name, type, spreadsheet_id, currency_code, timezone, is_mandatory, revision, updated_at, deleted_at` | Direktori ruang usaha dinamis (khusus di GSheet Keluarga) beserta ID spreadsheet masing-masing |
 | `ChangeLog` | `event_id, workspace_id, entity_type, entity_id, operation, revision, base_revision, origin_device_id, actor_user_id, occurred_at, schema_version, payload_json` | **Append-only event log** sumber sinkronisasi incremental antar perangkat |
+
+### Tab Tambahan Khusus Ruang Usaha (`business`)
+Saat memproyeksikan snapshot pada spreadsheet workspace bertipe `business`, aplikasi otomatis menambahkan & memperbarui 3 tab pembukuan siap-buka:
+- `LabaRugiBulanan`: `bulan, omzet, hpp, laba_kotor, gross_margin_pct, opex, laba_bersih, net_margin_pct, setor_modal, tarik_prive`
+- `PiutangHutang`: `id, jenis, pihak, total, terbayar, sisa, tanggal_terbit, jatuh_tempo, status, catatan`
+- `TutupKasir`: `id, tanggal, akun, saldo_sistem, saldo_aktual, selisih, catatan`
 
 ---
 

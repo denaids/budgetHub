@@ -18,8 +18,8 @@ Setiap event di `sync_queue_v2` dan tab `ChangeLog` Google Sheets memiliki struk
 | Field | Keterangan |
 | :--- | :--- |
 | `eventId` | UUID unik event (kunci idempotensi) |
-| `workspaceId` | UUID workspace `family` |
-| `entityType` | `account` \| `category` \| `transaction` \| `budget` \| `budget_line` \| `savings_goal` |
+| `workspaceId` | UUID workspace `family` atau `business` |
+| `entityType` | `account` \| `category` \| `transaction` \| `budget` \| `budget_line` \| `savings_goal` \| `workspace` |
 | `entityId` | UUID entitas |
 | `operation` | `upsert` \| `delete` (tombstone) |
 | `revision` | Integer revisi baru entitas (`base_revision + 1`) |
@@ -38,7 +38,7 @@ Setiap event di `sync_queue_v2` dan tab `ChangeLog` Google Sheets memiliki struk
 1. Buka transaksi SQLite (`withTransactionAsync`).
 2. Validasi invariant bisnis (nominal integer positif, akun asal != tujuan pada transfer, dsb.).
 3. Simpan entitas dengan `revision = old_revision + 1`.
-4. Jika `workspace.type === 'family'`, masukkan event ke `sync_queue_v2` (`status = 'pending'`).
+4. Jika `shouldEnqueueForWorkspace(workspace.type)` bernilai `true` (`workspace.type !== 'personal'`, yaitu `family` atau `business`), masukkan event ke `sync_queue_v2` (`status = 'pending'`).
 5. Commit transaksi SQLite & perbarui UI.
 
 ### B. Push (`sync_queue_v2` → Sheets `ChangeLog` & Snapshot Tabs)

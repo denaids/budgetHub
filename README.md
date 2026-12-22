@@ -4,8 +4,8 @@ Aplikasi keuangan pribadi & keluarga (**Android & iOS**) berbasis **Offline-Firs
 
 ## Arsitektur Hybrid Monorepo
 
-- `apps/mobile` — Aplikasi Mobile **Standalone & Offline-First** (React Native + Expo + TypeScript + SQLite v2):
-  - Multi-workspace (**Personal** terisolasi & **Family** tersinkron via Google Sheets).
+- `apps/mobile` — Aplikasi Mobile **Standalone & Offline-First** (React Native + Expo + TypeScript + SQLite v2, schema v7):
+  - Multi-workspace: **Personal** (wajib, terisolasi lokal), **Family** (wajib, tersinkron via Google Sheets), serta **Business / Ruang Usaha** dinamis (dapat dibuat/diarsipkan dengan spreadsheet terpisah & direktori tersinkron via Family).
   - Manajemen Akun (Kas, Bank, E-Wallet), Transaksi (`Income`, `Expense`, `Transfer`), Budget Bulanan, Target Tabungan, dan Laporan.
   - Google OAuth 2.0 + PKCE native, Encrypted Drive Backup + Recovery Point, Append-only `ChangeLog` Sync + Conflict Review, dan Gemini OCR Draft-First.
   - Fitur **Panduan** (kalkulator alokasi & 5 aturan emas keuangan keluarga) tetap dipertahankan; fitur *Revisi Semester (S2)* berstatus **Deprecated** (hanya arsip baca-saja untuk data lama).

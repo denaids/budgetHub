@@ -15,6 +15,9 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { BusinessCashCloseModal } from "../components/BusinessCashCloseModal";
+import { BusinessEquityBridgeModal } from "../components/BusinessEquityBridgeModal";
+import { BusinessInvoicesModal } from "../components/BusinessInvoicesModal";
 import { ContributeToFamilyModal } from "../components/PersonalFamilyBridgeModals";
 import { WorkspaceManagerModal } from "../components/WorkspaceManagerModal";
 import {
@@ -64,6 +67,9 @@ export function HomeScreen({
   const [consolidated, setConsolidated] = useState<ConsolidatedLocalOverview | null>(null);
   const [showConsolidated, setShowConsolidated] = useState(false);
   const [showContributeModal, setShowContributeModal] = useState(false);
+  const [equityBridgeMode, setEquityBridgeMode] = useState<"capital_in" | "prive_out" | null>(null);
+  const [showInvoicesModal, setShowInvoicesModal] = useState(false);
+  const [showCashCloseModal, setShowCashCloseModal] = useState(false);
   const [showWsManager, setShowWsManager] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -209,6 +215,50 @@ export function HomeScreen({
           </View>
         )}
       </View>
+
+      {/* Business Equity Bridge (Setor Modal & Tarik Prive) when active workspace is Business */}
+      {workspace.type === "business" && (
+        <View style={[styles.bridgeCard, { borderColor: "#FDE68A", backgroundColor: "#FFFBEB" }]}>
+          <View style={styles.rowBetween}>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.bridgeTitle, { color: "#92400E" }]}>
+                Modal & Prive ({workspace.name})
+              </Text>
+              <Text style={styles.bridgeHint}>
+                Terpisah dari Omzet & Biaya Operasional di Laporan Laba Rugi
+              </Text>
+            </View>
+          </View>
+          <View style={[styles.quickRow, { marginTop: 8, marginBottom: 0 }]}>
+            <TouchableOpacity
+              style={[styles.bridgeBtn, { flex: 1, alignItems: "center", backgroundColor: "#0F766E" }]}
+              onPress={() => setEquityBridgeMode("capital_in")}
+            >
+              <Text style={styles.bridgeBtnText}>⬇ Setor Modal</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.bridgeBtn, { flex: 1, alignItems: "center", backgroundColor: "#B45309" }]}
+              onPress={() => setEquityBridgeMode("prive_out")}
+            >
+              <Text style={styles.bridgeBtnText}>⬆ Tarik Prive</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.bridgeBtn, { flex: 1, alignItems: "center", backgroundColor: "#1D4ED8" }]}
+              onPress={() => setShowInvoicesModal(true)}
+            >
+              <Text style={styles.bridgeBtnText}>📄 Piutang/Hutang</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={[styles.quickRow, { marginTop: 6, marginBottom: 0 }]}>
+            <TouchableOpacity
+              style={[styles.bridgeBtn, { flex: 1, alignItems: "center", backgroundColor: "#334155" }]}
+              onPress={() => setShowCashCloseModal(true)}
+            >
+              <Text style={styles.bridgeBtnText}>🧾 Tutup Kasir & Rekonsiliasi</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
 
       {/* Global Quick Actions */}
       <View style={styles.quickRow}>
@@ -525,6 +575,43 @@ export function HomeScreen({
           onDataChanged();
         }}
       />
+
+      {workspace.type === "business" && equityBridgeMode && (
+        <BusinessEquityBridgeModal
+          visible={Boolean(equityBridgeMode)}
+          mode={equityBridgeMode}
+          businessWorkspace={workspace}
+          onClose={() => setEquityBridgeMode(null)}
+          onSaved={() => {
+            loadDashboard();
+            onDataChanged();
+          }}
+        />
+      )}
+
+      {workspace.type === "business" && (
+        <BusinessInvoicesModal
+          visible={showInvoicesModal}
+          businessWorkspace={workspace}
+          onClose={() => setShowInvoicesModal(false)}
+          onChanged={() => {
+            loadDashboard();
+            onDataChanged();
+          }}
+        />
+      )}
+
+      {workspace.type === "business" && (
+        <BusinessCashCloseModal
+          visible={showCashCloseModal}
+          businessWorkspace={workspace}
+          onClose={() => setShowCashCloseModal(false)}
+          onSaved={() => {
+            loadDashboard();
+            onDataChanged();
+          }}
+        />
+      )}
 
       <WorkspaceManagerModal
         visible={showWsManager}

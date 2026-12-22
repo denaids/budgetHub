@@ -43,6 +43,8 @@ import {
   getCurrentUser,
   getWorkspaceById,
   listAccounts,
+  listBusinessCashCloses,
+  listBusinessInvoices,
   listV2Categories,
   listWorkspaceDirectoryRows,
   listWorkspaceMembers,
@@ -775,40 +777,10 @@ export async function runFullSync(
   );
   await setSyncMeta("last_synced_at", now);
 
-  // 3. Project latest materialized state tabs if we pushed changes
-  if (pushed > 0) {
+  // 3. Project latest materialized state tabs if we pushed changes (or always for business accounting tabs)
+  if (pushed > 0 || familyWs.type === "business") {
     try {
-      const [members, accounts, categories, transactions, budgets, budgetLines, savingsGoals] =
-        await Promise.all([
-          listWorkspaceMembers(familyWs.id),
-          listAccounts(familyWs.id, true),
-          listV2Categories(familyWs.id, true),
-          db.getAllAsync<V2Transaction>(
-            "SELECT * FROM transactions WHERE workspace_id = ? AND status = 'posted'",
-            [familyWs.id]
-          ),
-          db.getAllAsync<MonthlyBudget>(
-            "SELECT * FROM budgets WHERE workspace_id = ?",
-            [familyWs.id]
-          ),
-          db.getAllAsync<BudgetLine>(
-            `SELECT bl.* FROM budget_lines bl
-             JOIN budgets b ON b.id = bl.budget_id
-             WHERE b.workspace_id = ?`,
-            [familyWs.id]
-          ),
-          db.getAllAsync<SavingsGoal>(
-            "SELECT * FROM savings_goals WHERE workspace_id = ?",
-            [familyWs.id]
-          ),
-        ]);
-
-      const workspaceDirectory =
-        familyWs.id === FAMILY_WORKSPACE_ID ? await listWorkspaceDirectoryRows() : undefined;
-      await sheetRepo.projectSnapshotTabs({
-        workspaceDirectory,
-        workspaceId: familyWs.id,
-        workspaceName: familyWs.name,
+      const [
         members,
         accounts,
         categories,
@@ -816,6 +788,54 @@ export async function runFullSync(
         budgets,
         budgetLines,
         savingsGoals,
+        businessInvoices,
+        businessCashCloses,
+      ] = await Promise.all([
+        listWorkspaceMembers(familyWs.id),
+        listAccounts(familyWs.id, true),
+        listV2Categories(familyWs.id, true),
+        db.getAllAsync<V2Transaction>(
+          "SELECT * FROM transactions WHERE workspace_id = ? AND status = 'posted'",
+          [familyWs.id]
+        ),
+        db.getAllAsync<MonthlyBudget>(
+          "SELECT * FROM budgets WHERE workspace_id = ?",
+          [familyWs.id]
+        ),
+        db.getAllAsync<BudgetLine>(
+          `SELECT bl.* FROM budget_lines bl
+           JOIN budgets b ON b.id = bl.budget_id
+           WHERE b.workspace_id = ?`,
+          [familyWs.id]
+        ),
+        db.getAllAsync<SavingsGoal>(
+          "SELECT * FROM savings_goals WHERE workspace_id = ?",
+          [familyWs.id]
+        ),
+        familyWs.type === "business"
+          ? listBusinessInvoices(familyWs.id)
+          : Promise.resolve([]),
+        familyWs.type === "business"
+          ? listBusinessCashCloses(familyWs.id)
+          : Promise.resolve([]),
+      ]);
+
+      const workspaceDirectory =
+        familyWs.id === FAMILY_WORKSPACE_ID ? await listWorkspaceDirectoryRows() : undefined;
+      await sheetRepo.projectSnapshotTabs({
+        workspaceDirectory,
+        workspaceId: familyWs.id,
+        workspaceName: familyWs.name,
+        workspaceType: familyWs.type,
+        members,
+        accounts,
+        categories,
+        transactions,
+        budgets,
+        budgetLines,
+        savingsGoals,
+        businessInvoices,
+        businessCashCloses,
       });
     } catch {
       // Materialized view projection is best-effort; ChangeLog already safely committed

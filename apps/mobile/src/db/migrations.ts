@@ -6,7 +6,7 @@ import {
 import type * as SQLite from "expo-sqlite";
 import { SQLITE_SCHEMA_STATEMENTS } from "./schema";
 
-export const CURRENT_DB_VERSION = 5;
+export const CURRENT_DB_VERSION = 7;
 
 export const DEFAULT_LOCAL_USER_ID = "usr-local-owner";
 export const PERSONAL_WORKSPACE_ID = "ws-personal-default";
@@ -704,5 +704,60 @@ export async function runDatabaseMigrations(db: SQLite.SQLiteDatabase): Promise<
     }
 
     await db.execAsync("PRAGMA user_version = 5;");
+  }
+
+  if (currentVersion < 6) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(`CREATE TABLE IF NOT EXISTS business_invoices (
+        id TEXT PRIMARY KEY NOT NULL,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('receivable', 'payable')),
+        counterparty_name TEXT NOT NULL,
+        total_amount INTEGER NOT NULL CHECK (total_amount > 0),
+        paid_amount INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
+        issue_date TEXT NOT NULL,
+        due_date TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('unpaid', 'partial', 'paid', 'cancelled')) DEFAULT 'unpaid',
+        category_id TEXT REFERENCES categories(id),
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        origin_device_id TEXT NOT NULL DEFAULT 'local-device',
+        deleted_at TEXT
+      );`);
+      await db.execAsync(
+        "CREATE INDEX IF NOT EXISTS idx_biz_invoices_ws_due ON business_invoices (workspace_id, status, due_date);"
+      );
+    });
+
+    await db.execAsync("PRAGMA user_version = 6;");
+  }
+
+  if (currentVersion < 7) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(`CREATE TABLE IF NOT EXISTS business_cash_closes (
+        id TEXT PRIMARY KEY NOT NULL,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id),
+        close_date TEXT NOT NULL,
+        expected_balance INTEGER NOT NULL,
+        actual_balance INTEGER NOT NULL,
+        discrepancy INTEGER NOT NULL,
+        adjustment_tx_id TEXT REFERENCES transactions(id) ON DELETE SET NULL,
+        note TEXT NOT NULL DEFAULT '',
+        closed_by_user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        origin_device_id TEXT NOT NULL DEFAULT 'local-device',
+        deleted_at TEXT
+      );`);
+      await db.execAsync(
+        "CREATE INDEX IF NOT EXISTS idx_biz_cash_closes_ws_date ON business_cash_closes (workspace_id, close_date DESC);"
+      );
+    });
+
+    await db.execAsync("PRAGMA user_version = 7;");
   }
 }
