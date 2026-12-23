@@ -205,13 +205,16 @@ export default function App() {
     setRefreshTrigger((n) => n + 1);
   };
 
+  const canSyncActive = Boolean(
+    activeWorkspace &&
+      (activeWorkspace.type !== "personal" || syncStats.ui_state !== "PERSONAL_LOCAL")
+  );
+
   const handleSync = async (overrideWorkspaceId?: string) => {
     if (syncing) return;
     const targetWsId =
       overrideWorkspaceId ??
-      (activeWorkspace && activeWorkspace.type !== "personal"
-        ? activeWorkspace.id
-        : FAMILY_WORKSPACE_ID);
+      (canSyncActive && activeWorkspace ? activeWorkspace.id : FAMILY_WORKSPACE_ID);
     const targetWsName =
       workspaces.find((w) => w.id === targetWsId)?.name ?? "Keluarga";
 
@@ -374,7 +377,7 @@ export default function App() {
                 />
               </TouchableOpacity>
 
-              {activeWorkspace && activeWorkspace.type !== "personal" && (
+              {canSyncActive && (
                 <TouchableOpacity
                   style={[styles.syncButton, syncing && styles.syncButtonDisabled]}
                   onPress={() => handleSync()}
@@ -398,7 +401,7 @@ export default function App() {
             <Text style={styles.syncStatusText}>
               {dbReady ? syncStatusLabel : "Menyiapkan SQLite v2..."}
             </Text>
-            {activeWorkspace && activeWorkspace.type !== "personal" && syncStats.last_synced_at && (
+            {canSyncActive && syncStats.last_synced_at && (
               <Text style={styles.syncTimestamp}>
                 • {new Date(syncStats.last_synced_at).toLocaleTimeString("id-ID")}
               </Text>

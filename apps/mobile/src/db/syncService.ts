@@ -42,6 +42,7 @@ import { FAMILY_WORKSPACE_ID } from "./migrations";
 import {
   getCurrentUser,
   getWorkspaceById,
+  hasDedicatedPersonalSheet,
   listAccounts,
   listBusinessCashCloses,
   listBusinessInvoices,
@@ -92,8 +93,10 @@ export async function getSyncStats(workspaceIdOverride?: string): Promise<Extend
   const db = await getDatabase();
   const activeWsId = workspaceIdOverride ?? (await getActiveWorkspaceId());
   const ws = await getWorkspaceById(activeWsId);
+  const personalSheetConfigured =
+    ws.type === "personal" ? await hasDedicatedPersonalSheet() : false;
 
-  if (!shouldEnqueueForWorkspace(ws.type)) {
+  if (!shouldEnqueueForWorkspace(ws.type, { personalSheetConfigured })) {
     return {
       pending_count: 0,
       failed_count: 0,
@@ -526,13 +529,13 @@ async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void
 }
 
 /**
- * Runs a full Family Workspace Synchronization cycle:
- * 1. Guard: refuses to sync Personal workspace records.
- * 2. Initializes versioned Family Sheets schema (`_meta` + `ChangeLog` + entity tabs).
+ * Runs a full Workspace Synchronization cycle (Keluarga, Usaha, or opt-in Pribadi with dedicated sheet):
+ * 1. Guard: refuses to sync Personal workspace unless bound to its own dedicated spreadsheet.
+ * 2. Initializes versioned Sheets schema (`_meta` + `ChangeLog` + entity tabs).
  * 3. Uploads optional receipts (if enabled by user).
  * 4. Pushes batched pending events idempotently to `ChangeLog` with exponential backoff on error.
  * 5. Pulls new `ChangeLog` events by cursor, detecting & isolating conflicts into `sync_conflicts`.
- * 6. Projects materialized tabs for family spreadsheet readability.
+ * 6. Projects materialized tabs for spreadsheet readability.
  */
 export async function runFullSync(
   workspaceId: string = FAMILY_WORKSPACE_ID,
@@ -546,23 +549,28 @@ export async function runFullSync(
 }> {
   const cfg = await getIntegrationConfig();
   const db = await getDatabase();
-  // Kept as `familyWs` for minimal diff: it is the target shared workspace (Keluarga or Usaha X).
+  // Kept as `familyWs` for minimal diff: it is the target workspace (Keluarga, Usaha X, or opt-in Pribadi).
   const familyWs = await getWorkspaceById(workspaceId);
-  if (!shouldEnqueueForWorkspace(familyWs.type)) {
-    throw new Error("Workspace Pribadi bersifat lokal & tidak pernah disinkronkan ke Google Sheets.");
+  const personalSheetConfigured = await hasDedicatedPersonalSheet();
+  if (!shouldEnqueueForWorkspace(familyWs.type, { personalSheetConfigured })) {
+    throw new Error(
+      "Workspace Pribadi masih mode lokal. Hubungkan GSheet Pribadi di Kelola Ruang untuk sinkronisasi multi-device."
+    );
   }
 
-  // Hard Guard: Purge any stray Personal-workspace items from the sync queue if ever present
-  await db.runAsync(
-    "DELETE FROM sync_queue_v2 WHERE workspace_id IN (SELECT id FROM workspaces WHERE type = 'personal')"
-  );
+  // Hard Guard: Purge any stray Personal-workspace items when no dedicated Personal sheet is configured
+  if (!personalSheetConfigured) {
+    await db.runAsync(
+      "DELETE FROM sync_queue_v2 WHERE workspace_id IN (SELECT id FROM workspaces WHERE type = 'personal')"
+    );
+  }
 
   // Support optional Backend API mode (Keluarga only)
   if (cfg.mode === "backend" && familyWs.id === FAMILY_WORKSPACE_ID) {
     const res = await apiFetch<{ data: Transaction[] }>("/api/transactions");
     const now = new Date().toISOString();
     await setSyncMeta("last_synced_at", now);
-    const stats = await getSyncStats();
+    const stats = await getSyncStats(familyWs.id);
     return {
       pushed: 0,
       failed: 0,
@@ -588,6 +596,15 @@ export async function runFullSync(
   if (!resolvedSheetId) {
     throw new Error(
       `Google Spreadsheet untuk "${familyWs.name}" belum dibuat/dihubungkan. Buka Kelola Ruang untuk membuatnya.`
+    );
+  }
+  if (
+    familyWs.type === "personal" &&
+    cfg.googleSheetId &&
+    resolvedSheetId === cfg.googleSheetId.trim()
+  ) {
+    throw new Error(
+      "Isolasi dilanggar: Spreadsheet Pribadi tidak boleh sama dengan Spreadsheet Keluarga."
     );
   }
   const sheetRepo: FamilySheetRepository =
@@ -842,7 +859,7 @@ export async function runFullSync(
     }
   }
 
-  const stats = await getSyncStats();
+  const stats = await getSyncStats(familyWs.id);
   return {
     pushed,
     failed,

@@ -226,8 +226,10 @@ describe("Financial Domain Invariants", () => {
     assert.equal(progress.items[0]?.status, "WARNING");
   });
 
-  it("isolates personal workspace from sync queue and detects conflicts", () => {
+  it("isolates personal workspace from family sync queue and allows opt-in dedicated personal sync", () => {
     assert.equal(shouldEnqueueForWorkspace("personal"), false);
+    assert.equal(shouldEnqueueForWorkspace("personal", { personalSheetConfigured: false }), false);
+    assert.equal(shouldEnqueueForWorkspace("personal", { personalSheetConfigured: true }), true);
     assert.equal(shouldEnqueueForWorkspace("family"), true);
 
     // Clean sequential update: local rev 1, remote base 1 -> rev 2

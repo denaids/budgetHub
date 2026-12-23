@@ -53,6 +53,7 @@ import {
   type WorkspaceMember,
   type WorkspaceRole,
 } from "@budget-hub/shared";
+import { getIntegrationConfig } from "../services/integrationConfig";
 import {
   getActiveWorkspaceId,
   getDatabase,
@@ -69,6 +70,15 @@ import {
 // Internal Sync Queue Helper (Strictly enforces Personal vs Family isolation)
 // ---------------------------------------------------------------------------
 
+export async function hasDedicatedPersonalSheet(): Promise<boolean> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ spreadsheet_id: string | null }>(
+    "SELECT spreadsheet_id FROM workspace_integrations WHERE workspace_id = ? AND provider = 'google_sheets'",
+    [PERSONAL_WORKSPACE_ID]
+  );
+  return Boolean(row?.spreadsheet_id?.trim());
+}
+
 async function enqueueFamilySyncEventInTx(params: {
   workspaceId: string;
   workspaceType: Workspace["type"];
@@ -80,8 +90,10 @@ async function enqueueFamilySyncEventInTx(params: {
   payload: unknown;
   now: string;
 }): Promise<void> {
-  if (!shouldEnqueueForWorkspace(params.workspaceType)) {
-    return; // Personal workspace NEVER enters sync_queue_v2
+  const personalSheetConfigured =
+    params.workspaceType === "personal" ? await hasDedicatedPersonalSheet() : false;
+  if (!shouldEnqueueForWorkspace(params.workspaceType, { personalSheetConfigured })) {
+    return; // Personal workspace NEVER enters sync_queue_v2 unless bound to its own dedicated sheet
   }
   const db = await getDatabase();
   await db.runAsync(
@@ -321,6 +333,23 @@ export async function addOrUpdateFamilyMember(params: {
   );
 
   return member;
+}
+
+export async function updateWorkspaceMemberRole(
+  memberId: string,
+  role: Extract<WorkspaceRole, "admin" | "member">
+): Promise<void> {
+  const db = await getDatabase();
+  const existing = await db.getFirstAsync<{ role: WorkspaceRole }>(
+    "SELECT role FROM workspace_members WHERE id = ?",
+    [memberId]
+  );
+  if (!existing) throw new Error("Anggota tidak ditemukan.");
+  if (existing.role === "owner") throw new Error("Peran owner tidak dapat diubah.");
+  await db.runAsync(
+    "UPDATE workspace_members SET role = ?, updated_at = ? WHERE id = ?",
+    [role, new Date().toISOString(), memberId]
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,6 +2344,150 @@ export async function archiveCustomWorkspace(workspaceId: string): Promise<void>
   }
 }
 
+/**
+ * Links a dedicated Google Spreadsheet to the Personal workspace for multi-device sync.
+ * Strictly forbids reusing the Family or any other workspace's spreadsheet ID.
+ */
+export async function linkPersonalSpreadsheet(spreadsheetId: string): Promise<void> {
+  const trimmed = spreadsheetId.trim();
+  if (!trimmed) {
+    throw new Error("Spreadsheet ID Pribadi wajib diisi.");
+  }
+
+  const cfg = await getIntegrationConfig();
+  if (cfg.googleSheetId && cfg.googleSheetId.trim() === trimmed) {
+    throw new Error(
+      "Spreadsheet Pribadi harus terpisah dari Spreadsheet Keluarga. Gunakan Spreadsheet ID yang berbeda."
+    );
+  }
+
+  const db = await getDatabase();
+  const otherInteg = await db.getFirstAsync<{ workspace_id: string }>(
+    `SELECT workspace_id FROM workspace_integrations
+     WHERE provider = 'google_sheets' AND spreadsheet_id = ? AND workspace_id != ?`,
+    [trimmed, PERSONAL_WORKSPACE_ID]
+  );
+  if (otherInteg) {
+    throw new Error(
+      "Spreadsheet ID tersebut sudah dipakai oleh ruang lain. Gunakan Spreadsheet khusus untuk Pribadi."
+    );
+  }
+
+  const now = new Date().toISOString();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT INTO workspace_integrations (
+        id, workspace_id, provider, spreadsheet_id, drive_folder_id, configuration_json, created_at, updated_at
+      ) VALUES (?, ?, 'google_sheets', ?, NULL, NULL, ?, ?)
+      ON CONFLICT(workspace_id, provider) DO UPDATE SET
+        spreadsheet_id = excluded.spreadsheet_id, updated_at = excluded.updated_at`,
+      [`${PERSONAL_WORKSPACE_ID}-int-sheets`, PERSONAL_WORKSPACE_ID, trimmed, now, now]
+    );
+
+    const existingQueued = new Set(
+      (
+        await db.getAllAsync<{ entity_type: string; entity_id: string }>(
+          "SELECT entity_type, entity_id FROM sync_queue_v2 WHERE workspace_id = ? AND status IN ('pending', 'processing')",
+          [PERSONAL_WORKSPACE_ID]
+        )
+      ).map((r) => `${r.entity_type}:${r.entity_id}`)
+    );
+
+    const enqueueBackfill = async (
+      entityType: SyncEntityType,
+      entityId: string,
+      revision: number,
+      deletedAt: string | null,
+      payload: unknown
+    ) => {
+      if (existingQueued.has(`${entityType}:${entityId}`)) return;
+      await db.runAsync(
+        `INSERT INTO sync_queue_v2 (
+          id, workspace_id, entity_type, entity_id, operation,
+          revision, base_revision, payload_json, created_at,
+          attempt_count, next_attempt_at, status, last_error_code
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'pending', NULL)`,
+        [
+          generateUuid(),
+          PERSONAL_WORKSPACE_ID,
+          entityType,
+          entityId,
+          deletedAt ? "delete" : "upsert",
+          revision,
+          Math.max(0, revision - 1),
+          JSON.stringify(payload),
+          now,
+        ]
+      );
+    };
+
+    const [accounts, categories, budgets, budgetLines, goals, txs] = await Promise.all([
+      db.getAllAsync<Account & { revision: number; deleted_at: string | null }>(
+        "SELECT * FROM accounts WHERE workspace_id = ?",
+        [PERSONAL_WORKSPACE_ID]
+      ),
+      db.getAllAsync<V2Category & { revision: number; deleted_at: string | null }>(
+        "SELECT * FROM categories WHERE workspace_id = ?",
+        [PERSONAL_WORKSPACE_ID]
+      ),
+      db.getAllAsync<MonthlyBudget & { revision: number; deleted_at: string | null }>(
+        "SELECT * FROM budgets WHERE workspace_id = ?",
+        [PERSONAL_WORKSPACE_ID]
+      ),
+      db.getAllAsync<BudgetLine & { revision: number; deleted_at: string | null }>(
+        `SELECT bl.* FROM budget_lines bl
+         JOIN budgets b ON b.id = bl.budget_id
+         WHERE b.workspace_id = ?`,
+        [PERSONAL_WORKSPACE_ID]
+      ),
+      db.getAllAsync<SavingsGoal & { revision: number; deleted_at: string | null }>(
+        "SELECT * FROM savings_goals WHERE workspace_id = ?",
+        [PERSONAL_WORKSPACE_ID]
+      ),
+      db.getAllAsync<V2Transaction & { revision: number; deleted_at: string | null }>(
+        "SELECT * FROM transactions WHERE workspace_id = ?",
+        [PERSONAL_WORKSPACE_ID]
+      ),
+    ]);
+
+    for (const row of accounts) {
+      await enqueueBackfill("account", row.id, row.revision ?? 1, row.deleted_at ?? null, row);
+    }
+    for (const row of categories) {
+      await enqueueBackfill("category", row.id, row.revision ?? 1, row.deleted_at ?? null, row);
+    }
+    for (const row of budgets) {
+      await enqueueBackfill("budget", row.id, row.revision ?? 1, row.deleted_at ?? null, row);
+    }
+    for (const row of budgetLines) {
+      await enqueueBackfill("budget_line", row.id, row.revision ?? 1, row.deleted_at ?? null, row);
+    }
+    for (const row of goals) {
+      await enqueueBackfill("savings_goal", row.id, row.revision ?? 1, row.deleted_at ?? null, row);
+    }
+    for (const row of txs) {
+      await enqueueBackfill("transaction", row.id, row.revision ?? 1, row.deleted_at ?? null, row);
+    }
+  });
+}
+
+/** Disconnects Personal GSheet sync and returns Personal workspace to strictly local-only mode. */
+export async function unlinkPersonalSpreadsheet(): Promise<void> {
+  const db = await getDatabase();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "DELETE FROM workspace_integrations WHERE workspace_id = ? AND provider = 'google_sheets'",
+      [PERSONAL_WORKSPACE_ID]
+    );
+    await db.runAsync("DELETE FROM sync_queue_v2 WHERE workspace_id = ?", [PERSONAL_WORKSPACE_ID]);
+    await db.runAsync("DELETE FROM sync_conflicts WHERE workspace_id = ?", [PERSONAL_WORKSPACE_ID]);
+    await db.runAsync(
+      "DELETE FROM sync_metadata WHERE workspace_id = ? AND provider = 'google_sheets'",
+      [PERSONAL_WORKSPACE_ID]
+    );
+  });
+}
+
 /** Links a (newly created) Google Spreadsheet to a dynamic workspace and publishes it to the directory. */
 export async function setWorkspaceSpreadsheet(
   workspaceId: string,
@@ -2399,19 +2572,17 @@ async function ensureBridgeCategoryInTx(params: {
     ]
   );
 
-  if (shouldEnqueueForWorkspace(params.workspaceType)) {
-    await enqueueFamilySyncEventInTx({
-      workspaceId: params.workspaceId,
-      workspaceType: params.workspaceType,
-      entityType: "category",
-      entityId: cat.id,
-      operation: "upsert",
-      revision: 1,
-      baseRevision: 0,
-      payload: cat,
-      now: params.now,
-    });
-  }
+  await enqueueFamilySyncEventInTx({
+    workspaceId: params.workspaceId,
+    workspaceType: params.workspaceType,
+    entityType: "category",
+    entityId: cat.id,
+    operation: "upsert",
+    revision: 1,
+    baseRevision: 0,
+    payload: cat,
+    now: params.now,
+  });
 }
 
 async function transferPersonalBusinessEquity(params: {

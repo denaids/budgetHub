@@ -16,6 +16,7 @@ import {
 import {
   FAMILY_WORKSPACE_ID,
   addOrUpdateFamilyMember,
+  updateWorkspaceMemberRole,
   listUnresolvedConflicts,
   listWorkspaceMembers,
 } from "../db/repositories";
@@ -108,6 +109,18 @@ export function FamilyScreen({
       });
       setNewName("");
       setNewEmail("");
+      await loadFamilyData();
+      onDataChanged();
+    } catch (err) {
+      Alert.alert("Gagal", err instanceof Error ? err.message : "Error");
+    }
+  };
+
+  const handleToggleMemberRole = async (m: WorkspaceMember) => {
+    if (m.role === "owner") return;
+    const nextRole = m.role === "admin" ? "member" : "admin";
+    try {
+      await updateWorkspaceMemberRole(m.id, nextRole);
       await loadFamilyData();
       onDataChanged();
     } catch (err) {
@@ -244,8 +257,20 @@ export function FamilyScreen({
               <Text style={styles.memberName}>{m.display_name || "Anggota"}</Text>
               {m.email ? <Text style={styles.metaText}>{m.email}</Text> : null}
             </View>
-            <View style={styles.roleBadge}>
-              <Text style={styles.roleText}>{m.role.toUpperCase()}</Text>
+            <View style={styles.memberActions}>
+              <View style={styles.roleBadge}>
+                <Text style={styles.roleText}>{m.role.toUpperCase()}</Text>
+              </View>
+              {m.role !== "owner" && (
+                <TouchableOpacity
+                  style={styles.roleToggleBtn}
+                  onPress={() => handleToggleMemberRole(m)}
+                >
+                  <Text style={styles.roleToggleText}>
+                    {m.role === "admin" ? "Jadikan Anggota" : "Jadikan Admin"}
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
           </View>
         ))}
@@ -375,6 +400,16 @@ const styles = StyleSheet.create({
     borderTopColor: "#F1F5F9",
   },
   memberName: { fontSize: 13, fontWeight: "600", color: colors.text },
+  memberActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  roleToggleBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors.primary,
+    backgroundColor: colors.white,
+  },
+  roleToggleText: { fontSize: 10, fontWeight: "700", color: colors.primary },
   roleBadge: {
     backgroundColor: colors.surface,
     paddingHorizontal: 8,

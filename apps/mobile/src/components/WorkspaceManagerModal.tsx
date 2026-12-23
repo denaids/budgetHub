@@ -14,9 +14,11 @@ import {
 import {
   archiveCustomWorkspace,
   createCustomWorkspace,
+  linkPersonalSpreadsheet,
   listWorkspacesWithSheets,
   renameCustomWorkspace,
   setWorkspaceSpreadsheet,
+  unlinkPersonalSpreadsheet,
   type WorkspaceWithSheet,
 } from "../db/repositories";
 import {
@@ -40,6 +42,8 @@ export function WorkspaceManagerModal({
   const [newName, setNewName] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
+  const [linkingPersonal, setLinkingPersonal] = useState(false);
+  const [personalSheetInput, setPersonalSheetInput] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -57,13 +61,21 @@ export function WorkspaceManagerModal({
   const provisionSheet = async (ws: WorkspaceWithSheet) => {
     setBusyId(ws.id);
     try {
-      const spreadsheetId = await createWorkspaceSpreadsheetMobile(
-        `Budget-Hub \u2014 ${ws.name}`
-      );
-      await setWorkspaceSpreadsheet(ws.id, spreadsheetId);
+      const title =
+        ws.type === "personal"
+          ? "Budget-Hub \u2014 Pribadi (Private)"
+          : `Budget-Hub \u2014 ${ws.name}`;
+      const spreadsheetId = await createWorkspaceSpreadsheetMobile(title);
+      if (ws.type === "personal") {
+        await linkPersonalSpreadsheet(spreadsheetId);
+      } else {
+        await setWorkspaceSpreadsheet(ws.id, spreadsheetId);
+      }
       await new GoogleFamilySheetRepository(spreadsheetId).ensureFamilySchema(ws.id, ws.name);
       setFeedback(
-        `GSheet "${ws.name}" berhasil dibuat. Bagikan akses Editor ke anggota keluarga yang boleh melihatnya, lalu sinkronkan.`
+        ws.type === "personal"
+          ? `GSheet Pribadi berhasil dibuat (${spreadsheetId}). Simpan/salin ID ini untuk dihubungkan di perangkat lain, lalu tekan Sync.`
+          : `GSheet "${ws.name}" berhasil dibuat. Bagikan akses Editor ke anggota keluarga yang boleh melihatnya, lalu sinkronkan.`
       );
     } catch (err) {
       setFeedback(
@@ -74,6 +86,47 @@ export function WorkspaceManagerModal({
       await load();
       onChanged();
     }
+  };
+
+  const handleLinkPersonalSheet = async (ws: WorkspaceWithSheet) => {
+    setFeedback(null);
+    setBusyId(ws.id);
+    try {
+      const trimmed = personalSheetInput.trim();
+      await linkPersonalSpreadsheet(trimmed);
+      await new GoogleFamilySheetRepository(trimmed).ensureFamilySchema(ws.id, ws.name);
+      setPersonalSheetInput("");
+      setLinkingPersonal(false);
+      setFeedback("GSheet Pribadi terhubung. Tekan Sync untuk menyinkronkan data antar perangkat.");
+    } catch (err) {
+      setFeedback(
+        `Gagal menghubungkan GSheet Pribadi: ${err instanceof Error ? err.message : "Error"}`
+      );
+    } finally {
+      setBusyId(null);
+      await load();
+      onChanged();
+    }
+  };
+
+  const handleUnlinkPersonalSheet = () => {
+    Alert.alert(
+      "Putuskan GSheet Pribadi",
+      "Kembalikan ruang Pribadi ke mode lokal di HP? Data lokal tetap aman dan tidak terhapus.",
+      [
+        { text: "Batal", style: "cancel" },
+        {
+          text: "Putuskan",
+          style: "destructive",
+          onPress: async () => {
+            await unlinkPersonalSpreadsheet();
+            setFeedback("GSheet Pribadi diputuskan. Ruang Pribadi kembali ke mode lokal.");
+            await load();
+            onChanged();
+          },
+        },
+      ]
+    );
   };
 
   const handleCreate = async () => {
@@ -192,13 +245,96 @@ export function WorkspaceManagerModal({
 
               <Text style={styles.meta}>
                 {ws.type === "personal"
-                  ? "Lokal di HP \u2022 tidak pernah disinkronkan ke GSheet"
+                  ? ws.spreadsheet_id
+                    ? `GSheet Pribadi (terpisah): ${ws.spreadsheet_id.slice(0, 18)}\u2026`
+                    : "Lokal di HP \u2022 opsional: hubungkan GSheet Pribadi untuk multi-device"
                   : ws.type === "family"
                     ? "GSheet Keluarga (diatur di Pengaturan)"
                     : ws.spreadsheet_id
                       ? `GSheet: ${ws.spreadsheet_id.slice(0, 18)}\u2026`
                       : "GSheet belum dibuat"}
               </Text>
+
+              {ws.type === "personal" && (
+                <View style={styles.actionRow}>
+                  {!ws.spreadsheet_id ? (
+                    linkingPersonal ? (
+                      <View style={{ flex: 1, gap: 6 }}>
+                        <TextInput
+                          style={styles.input}
+                          value={personalSheetInput}
+                          onChangeText={setPersonalSheetInput}
+                          placeholder="Tempel Spreadsheet ID Pribadi"
+                          placeholderTextColor="#94A3B8"
+                          autoCapitalize="none"
+                        />
+                        <View style={styles.actionRow}>
+                          <TouchableOpacity
+                            style={styles.smallPrimary}
+                            onPress={() => handleLinkPersonalSheet(ws)}
+                            disabled={busy}
+                          >
+                            {busy ? (
+                              <ActivityIndicator size="small" color="#FFFFFF" />
+                            ) : (
+                              <Text style={styles.primaryText}>Hubungkan</Text>
+                            )}
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={styles.smallGhost}
+                            onPress={() => {
+                              setLinkingPersonal(false);
+                              setPersonalSheetInput("");
+                            }}
+                          >
+                            <Text style={styles.ghostText}>Batal</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ) : (
+                      <>
+                        <TouchableOpacity
+                          style={styles.smallPrimary}
+                          onPress={() => provisionSheet(ws)}
+                          disabled={busy}
+                        >
+                          {busy ? (
+                            <ActivityIndicator size="small" color="#FFFFFF" />
+                          ) : (
+                            <Text style={styles.primaryText}>Buat GSheet Pribadi</Text>
+                          )}
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={styles.smallGhost}
+                          onPress={() => setLinkingPersonal(true)}
+                          disabled={busy}
+                        >
+                          <Text style={styles.ghostText}>Hubungkan ID</Text>
+                        </TouchableOpacity>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <TouchableOpacity
+                        style={styles.smallGhost}
+                        onPress={() =>
+                          Linking.openURL(
+                            `https://docs.google.com/spreadsheets/d/${ws.spreadsheet_id}`
+                          )
+                        }
+                      >
+                        <Text style={styles.ghostText}>Buka GSheet</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.smallDanger}
+                        onPress={handleUnlinkPersonalSheet}
+                      >
+                        <Text style={styles.dangerText}>Putuskan</Text>
+                      </TouchableOpacity>
+                    </>
+                  )}
+                </View>
+              )}
 
               {!locked && (
                 <View style={styles.actionRow}>

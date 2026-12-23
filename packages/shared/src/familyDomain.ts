@@ -870,9 +870,17 @@ export interface SyncConflictRecord {
 
 /**
  * Invariant guard: Personal workspace changes MUST NEVER enter the Family sync queue.
+ * Personal workspace only enters its own sync queue when explicitly bound to a dedicated
+ * Personal Google Spreadsheet (separate from the Family spreadsheet).
  */
-export function shouldEnqueueForWorkspace(workspaceType: WorkspaceType): boolean {
-  return workspaceType !== "personal";
+export function shouldEnqueueForWorkspace(
+  workspaceType: WorkspaceType,
+  options?: { personalSheetConfigured?: boolean }
+): boolean {
+  if (workspaceType === "personal") {
+    return Boolean(options?.personalSheetConfigured);
+  }
+  return true;
 }
 
 export function detectSyncConflict(params: {

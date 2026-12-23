@@ -39,10 +39,11 @@ describe("Dynamic business workspaces & mandatory lock", () => {
     assert.throws(() => validateCustomWorkspaceName("A"));
   });
 
-  it("syncs business workspaces but never personal; sqlite int flag parses to boolean", () => {
+  it("syncs business workspaces and personal only when dedicated sheet is configured; sqlite int flag parses to boolean", () => {
     assert.equal(shouldEnqueueForWorkspace("business"), true);
     assert.equal(shouldEnqueueForWorkspace("family"), true);
     assert.equal(shouldEnqueueForWorkspace("personal"), false);
+    assert.equal(shouldEnqueueForWorkspace("personal", { personalSheetConfigured: true }), true);
 
     const ws = WorkspaceSchema.parse({
       id: "ws-biz-1",
