@@ -83,16 +83,19 @@ type PrimaryTabKey = "home" | "budget" | "activity" | "reports" | "family";
 type ActiveScreenKey = PrimaryTabKey | "panduan" | "settings";
 
 export default function App() {
-  const [fontsLoaded] = useFonts({
+  const [fontsLoaded, fontError] = useFonts({
     "Inter-Regular": Inter_400Regular,
     "Inter-Medium": Inter_500Medium,
     "Inter-SemiBold": Inter_600SemiBold,
     "Inter-Bold": Inter_700Bold,
   });
+  const fontsReady = fontsLoaded || Boolean(fontError);
 
   const [activeScreen, setActiveScreen] = useState<ActiveScreenKey>("home");
   const [lang, setLang] = useState<Language>("id");
   const [dbReady, setDbReady] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootAttempt, setBootAttempt] = useState(0);
 
   // PIN Lock (salted hash in SecureStore)
   const [locked, setLocked] = useState(false);
@@ -145,22 +148,38 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
-      await getDatabase();
-      const [pinConfigured, onboarded] = await Promise.all([
-        hasAppPinConfigured(),
-        getSyncMeta("onboarding_v2_completed"),
-      ]);
-      if (pinConfigured) {
-        setLocked(true);
+      try {
+        setBootError(null);
+        await getDatabase();
+        const [pinConfigured, onboarded] = await Promise.all([
+          hasAppPinConfigured(),
+          getSyncMeta("onboarding_v2_completed"),
+        ]);
+        if (cancelled) return;
+        if (pinConfigured) {
+          setLocked(true);
+        }
+        if (!onboarded) {
+          setShowOnboarding(true);
+        }
+        await refreshAppState();
+        if (!cancelled) {
+          setDbReady(true);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setBootError(
+            err instanceof Error ? err.message : "Gagal menyiapkan database lokal."
+          );
+        }
       }
-      if (!onboarded) {
-        setShowOnboarding(true);
-      }
-      await refreshAppState();
-      setDbReady(true);
     })();
-  }, [refreshAppState]);
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshAppState, bootAttempt]);
 
   useEffect(() => {
     if (!dbReady) return;
@@ -179,11 +198,17 @@ export default function App() {
   }, [dbReady]);
 
   useEffect(() => {
-    if (dbReady && fontsLoaded) {
+    if ((dbReady || Boolean(bootError)) && fontsReady) {
       SplashScreen.hideAsync().catch(() => {});
       hideNativeBootSplash();
+      return;
     }
-  }, [dbReady, fontsLoaded]);
+    const fallbackTimer = setTimeout(() => {
+      SplashScreen.hideAsync().catch(() => {});
+      hideNativeBootSplash();
+    }, 5000);
+    return () => clearTimeout(fallbackTimer);
+  }, [dbReady, bootError, fontsReady]);
 
   const handleUnlock = async () => {
     const ok = await verifyAppPin(pinAttempt);
@@ -297,6 +322,31 @@ export default function App() {
             : syncStats.ui_state === "READY_TO_SYNC"
               ? `${syncStats.pending_count} Menunggu Sinkron`
               : `${activeWorkspace?.name ?? "Keluarga"} Tersinkron`;
+
+  if (bootError) {
+    return (
+      <SafeAreaProvider>
+        <SafeAreaView style={styles.lockContainer}>
+          <StatusBar style="dark" />
+          <View style={styles.lockCard}>
+            <View style={styles.lockLogoWrap}>
+              <BrandLogo height={60} />
+            </View>
+            <Text style={[styles.lockSub, { textAlign: "center", color: colors.text }]}>
+              Gagal memuat database lokal saat memulai aplikasi
+            </Text>
+            <Text style={styles.lockError}>{bootError}</Text>
+            <TouchableOpacity
+              style={styles.lockBtn}
+              onPress={() => setBootAttempt((n) => n + 1)}
+            >
+              <Text style={styles.lockBtnText}>Coba Lagi</Text>
+            </TouchableOpacity>
+          </View>
+        </SafeAreaView>
+      </SafeAreaProvider>
+    );
+  }
 
   if (locked) {
     return (

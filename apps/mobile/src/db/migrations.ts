@@ -6,7 +6,7 @@ import {
 import type * as SQLite from "expo-sqlite";
 import { SQLITE_SCHEMA_STATEMENTS } from "./schema";
 
-export const CURRENT_DB_VERSION = 7;
+export const CURRENT_DB_VERSION = 8;
 
 export const DEFAULT_LOCAL_USER_ID = "usr-local-owner";
 export const PERSONAL_WORKSPACE_ID = "ws-personal-default";
@@ -763,8 +763,12 @@ export async function runDatabaseMigrations(db: SQLite.SQLiteDatabase): Promise<
 
   if (currentVersion < 8) {
     await db.withTransactionAsync(async () => {
-      const bizWorkspaces = await db.getAllAsync<{ id: string; origin_device_id: string }>(
-        "SELECT id, origin_device_id FROM workspaces WHERE type = 'business' AND deleted_at IS NULL;"
+      const devRow = await db.getFirstAsync<{ value: string }>(
+        "SELECT value FROM sync_meta WHERE key = 'origin_device_id'"
+      );
+      const originDeviceId = devRow?.value || "local-device";
+      const bizWorkspaces = await db.getAllAsync<{ id: string }>(
+        "SELECT id FROM workspaces WHERE type = 'business' AND deleted_at IS NULL;"
       );
       const now = new Date().toISOString();
       for (const ws of bizWorkspaces) {
@@ -774,7 +778,7 @@ export async function runDatabaseMigrations(db: SQLite.SQLiteDatabase): Promise<
             id, workspace_id, group_name, name, type, parent_id, icon, color,
             is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
           ) VALUES (?, ?, 'Belanja Modal (CapEx)', 'Pembelian Aset & Peralatan', 'expense', NULL, 'package', NULL, 0, 0, ?, ?, 1, ?, NULL);`,
-          [catId, ws.id, now, now, ws.origin_device_id || "local-device"]
+          [catId, ws.id, now, now, originDeviceId]
         );
       }
     });
