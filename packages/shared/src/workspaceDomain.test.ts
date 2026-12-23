@@ -154,6 +154,7 @@ describe("Dynamic business workspaces & mandatory lock", () => {
       { ...baseTx, id: "tx-5", type: "expense", category_id: "ws-biz-CAT-BIZ-PRIVE", amount: 1_500_000, note: `Tarik profit ${BUSINESS_PRIVE_OUT_TAG}` },
       { ...baseTx, id: "tx-6", type: "transfer", category_id: null, destination_account_id: "acc-2", amount: 2_000_000, note: "Pindah kas" },
       { ...baseTx, id: "tx-7", type: "income", category_id: "ws-biz-CAT-BIZ-INC-01", amount: 999_000, note: "Draft", status: "draft" },
+      { ...baseTx, id: "tx-8", type: "expense", category_id: "ws-biz-CAT-BIZ-CAPEX-01", amount: 6_000_000, note: "Beli mesin kasir & etalase" },
     ];
 
     const pnl = calculateBusinessPnL({
@@ -168,12 +169,13 @@ describe("Dynamic business workspaces & mandatory lock", () => {
     assert.equal(pnl.gross_profit, 6_000_000);
     assert.equal(pnl.gross_margin_pct, 60);
     assert.equal(pnl.opex, 2_500_000);
+    assert.equal(pnl.capex, 6_000_000);
     assert.equal(pnl.net_profit, 3_500_000);
     assert.equal(pnl.net_margin_pct, 35);
     assert.equal(pnl.capital_in, 5_000_000);
     assert.equal(pnl.prive_out, 1_500_000);
     assert.equal(pnl.net_equity_flow, 3_500_000);
-    assert.equal(pnl.transaction_count, 3);
+    assert.equal(pnl.transaction_count, 4);
   });
 
   it("summarizes business receivables/payables, remaining amounts, and overdue status", () => {
@@ -392,7 +394,7 @@ describe("Dynamic business workspaces & mandatory lock", () => {
 
     const pnlRows = buildBusinessMonthlyPnLRows(txs, categories);
     assert.equal(pnlRows.length, 1);
-    assert.deepEqual(pnlRows[0], ["2026-12", 2_000_000, 800_000, 1_200_000, 60, 0, 1_200_000, 60, 0, 0]);
+    assert.deepEqual(pnlRows[0], ["2026-12", 2_000_000, 800_000, 1_200_000, 60, 0, 1_200_000, 60, 0, 0, 0]);
 
     const inv = BusinessInvoiceSchema.parse({
       id: "inv-1",

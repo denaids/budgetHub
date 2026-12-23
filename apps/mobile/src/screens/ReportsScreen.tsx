@@ -242,9 +242,15 @@ export function ReportsScreen({ workspace, refreshTrigger }: ReportsScreenProps)
                     {formatRp(businessPnL.prive_out)}
                   </Text>
                 </View>
+                <View style={[styles.box, { backgroundColor: colors.white }]}>
+                  <Text style={styles.label}>Belanja Modal (CapEx)</Text>
+                  <Text style={[styles.catVal, { color: "#1D4ED8" }]}>
+                    {formatRp(businessPnL.capex)}
+                  </Text>
+                </View>
               </View>
               <Text style={styles.sub}>
-                *Setor Modal & Tarik Prive dicatat di arus ekuitas sehingga tidak memengaruhi Omzet maupun Laba Bersih.
+                *Setor Modal, Tarik Prive, dan Belanja Modal (CapEx) dipisahkan dari OPEX sehingga tidak memengaruhi Omzet maupun Laba Bersih.
               </Text>
             </View>
           )}

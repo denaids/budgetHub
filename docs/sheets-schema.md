@@ -26,7 +26,7 @@ Satu file Google Spreadsheet per **Family Workspace** (dan masing-masing **Busin
 
 ### Tab Tambahan Khusus Ruang Usaha (`business`)
 Saat memproyeksikan snapshot pada spreadsheet workspace bertipe `business`, aplikasi otomatis menambahkan & memperbarui 3 tab pembukuan siap-buka:
-- `LabaRugiBulanan`: `bulan, omzet, hpp, laba_kotor, gross_margin_pct, opex, laba_bersih, net_margin_pct, setor_modal, tarik_prive`
+- `LabaRugiBulanan`: `bulan, omzet, hpp, laba_kotor, gross_margin_pct, opex, laba_bersih, net_margin_pct, setor_modal, tarik_prive, capex`
 - `PiutangHutang`: `id, jenis, pihak, total, terbayar, sisa, tanggal_terbit, jatuh_tempo, status, catatan`
 - `TutupKasir`: `id, tanggal, akun, saldo_sistem, saldo_aktual, selisih, catatan`
 

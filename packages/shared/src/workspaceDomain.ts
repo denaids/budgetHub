@@ -15,6 +15,7 @@ export const BUSINESS_CAPITAL_IN_TAG = "[BRIDGE:MODAL_IN]";
 export const BUSINESS_PRIVE_OUT_TAG = "[BRIDGE:PRIVE_OUT]";
 export const BUSINESS_EQUITY_GROUP = "Ekuitas & Modal";
 export const BUSINESS_COGS_GROUP = "Biaya Pokok";
+export const BUSINESS_CAPEX_GROUP = "Belanja Modal (CapEx)";
 
 export const MANDATORY_WORKSPACE_ERROR =
   "Workspace wajib (Pribadi / Keluarga) bersifat permanen dan tidak dapat diubah, diarsipkan, atau dihapus.";
@@ -77,6 +78,7 @@ export const DEFAULT_BUSINESS_CATEGORIES = [
   ["CAT-BIZ-EXP-05", "Biaya Operasional", "Pemasaran & Iklan", "expense", "megaphone"],
   ["CAT-BIZ-EXP-06", "Kewajiban", "Pajak & Perizinan", "expense", "file-text"],
   ["CAT-BIZ-EXP-07", "Biaya Operasional", "Lain-lain", "expense", "tag"],
+  ["CAT-BIZ-CAPEX-01", "Belanja Modal (CapEx)", "Pembelian Aset & Peralatan", "expense", "package"],
 ] as const;
 
 // ---------------------------------------------------------------------------
@@ -89,6 +91,7 @@ export interface BusinessPnLSummary {
   gross_profit: number;
   gross_margin_pct: number;
   opex: number;
+  capex: number;
   net_profit: number;
   net_margin_pct: number;
   capital_in: number;
@@ -100,8 +103,8 @@ export interface BusinessPnLSummary {
 /**
  * Computes integer-rupiah Profit & Loss (Laba Rugi) for a business workspace over [startDate, endDate].
  * - Excludes `transfer` transactions from P&L.
- * - Separates Owner Capital Injection (Modal Masuk) and Owner Draw (Prive) from Revenue & OPEX.
- * - Classifies expenses under group `Biaya Pokok` as COGS (HPP); remaining operational expenses as OPEX.
+ * - Separates Owner Capital Injection (Modal Masuk), Owner Draw (Prive), and Capital Expenditure (CapEx) from Revenue & OPEX.
+ * - Classifies expenses under group `Biaya Pokok` as COGS (HPP); `Belanja Modal (CapEx)` as CapEx; remaining operational expenses as OPEX.
  */
 export function calculateBusinessPnL(params: {
   transactions: ReadonlyArray<V2Transaction>;
@@ -114,6 +117,7 @@ export function calculateBusinessPnL(params: {
   let revenue = 0;
   let cogs = 0;
   let opex = 0;
+  let capex = 0;
   let capitalIn = 0;
   let priveOut = 0;
   let transactionCount = 0;
@@ -139,6 +143,9 @@ export function calculateBusinessPnL(params: {
       } else if (cat?.group_name === BUSINESS_COGS_GROUP) {
         cogs += tx.amount;
         transactionCount += 1;
+      } else if (cat?.group_name === BUSINESS_CAPEX_GROUP || tx.category_id?.endsWith("-CAT-BIZ-CAPEX-01")) {
+        capex += tx.amount;
+        transactionCount += 1;
       } else {
         opex += tx.amount;
         transactionCount += 1;
@@ -157,6 +164,7 @@ export function calculateBusinessPnL(params: {
     gross_profit: grossProfit,
     gross_margin_pct: grossMarginPct,
     opex,
+    capex,
     net_profit: netProfit,
     net_margin_pct: netMarginPct,
     capital_in: capitalIn,
@@ -423,6 +431,7 @@ export const BUSINESS_ACCOUNTING_SHEET_HEADERS: Record<
     "net_margin_pct",
     "setor_modal",
     "tarik_prive",
+    "capex",
   ],
   PiutangHutang: [
     "id",
@@ -476,6 +485,7 @@ export function buildBusinessMonthlyPnLRows(
       pnl.net_margin_pct,
       pnl.capital_in,
       pnl.prive_out,
+      pnl.capex,
     ];
   });
 }

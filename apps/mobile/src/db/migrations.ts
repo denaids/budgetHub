@@ -760,4 +760,25 @@ export async function runDatabaseMigrations(db: SQLite.SQLiteDatabase): Promise<
 
     await db.execAsync("PRAGMA user_version = 7;");
   }
+
+  if (currentVersion < 8) {
+    await db.withTransactionAsync(async () => {
+      const bizWorkspaces = await db.getAllAsync<{ id: string; origin_device_id: string }>(
+        "SELECT id, origin_device_id FROM workspaces WHERE type = 'business' AND deleted_at IS NULL;"
+      );
+      const now = new Date().toISOString();
+      for (const ws of bizWorkspaces) {
+        const catId = `${ws.id}-CAT-BIZ-CAPEX-01`;
+        await db.runAsync(
+          `INSERT OR IGNORE INTO categories (
+            id, workspace_id, group_name, name, type, parent_id, icon, color,
+            is_system, is_archived, created_at, updated_at, revision, origin_device_id, deleted_at
+          ) VALUES (?, ?, 'Belanja Modal (CapEx)', 'Pembelian Aset & Peralatan', 'expense', NULL, 'package', NULL, 0, 0, ?, ?, 1, ?, NULL);`,
+          [catId, ws.id, now, now, ws.origin_device_id || "local-device"]
+        );
+      }
+    });
+
+    await db.execAsync("PRAGMA user_version = 8;");
+  }
 }
