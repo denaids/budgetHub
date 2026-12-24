@@ -24,6 +24,7 @@ import {
 } from "react-native";
 import { getTransactionItems, type V2TransactionRich } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 function formatRp(amount: number): string {
   return `Rp ${Math.round(amount).toLocaleString("id-ID")}`;
@@ -155,7 +156,7 @@ export function BusinessReceiptModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.overlay}>
+      <KeyboardAwareModalView style={styles.overlay}>
         <View style={styles.card}>
           <View style={styles.headerRow}>
             <View style={{ flex: 1 }}>
@@ -169,7 +170,11 @@ export function BusinessReceiptModal({
             </TouchableOpacity>
           </View>
 
-          <ScrollView showsVerticalScrollIndicator={false} style={{ marginTop: 10 }}>
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            style={{ marginTop: 10 }}
+          >
             <View style={styles.receiptBox}>
               <View style={styles.headerRow}>
                 <Text style={styles.bizName}>{workspace.name}</Text>
@@ -310,7 +315,7 @@ export function BusinessReceiptModal({
             </View>
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

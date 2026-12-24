@@ -29,6 +29,7 @@ import {
   type WorkspaceDashboardData,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "../components/KeyboardAwareModalView";
 
 function formatRp(amount: number): string {
   const prefix = amount < 0 ? "-Rp " : "Rp ";
@@ -529,7 +530,7 @@ export function HomeScreen({
         animationType="fade"
         onRequestClose={() => setShowAccModal(false)}
       >
-        <View style={styles.modalBackdrop}>
+        <KeyboardAwareModalView style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <Text style={styles.cardTitle}>
               {editingAccId ? "Edit Akun / Dompet" : "Tambah Akun Baru"}
@@ -582,7 +583,7 @@ export function HomeScreen({
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+        </KeyboardAwareModalView>
       </Modal>
 
       <ContributeToFamilyModal

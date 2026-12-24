@@ -16,6 +16,7 @@ import {
   saveBusinessCatalogItem,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 const UNIT_PRESETS_GOODS = ["pcs", "box", "pack", "kg", "liter", "porsi"];
 const UNIT_PRESETS_SERVICE = ["jasa", "sesi", "jam", "paket", "unit", "proyek"];
@@ -167,7 +168,7 @@ export function BusinessCatalogModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.overlay}>
+      <KeyboardAwareModalView style={styles.overlay}>
         <View style={styles.card}>
           <View style={styles.headerRow}>
             <View style={{ flex: 1 }}>
@@ -216,7 +217,11 @@ export function BusinessCatalogModal({
             placeholderTextColor="#94A3B8"
           />
 
-          <ScrollView showsVerticalScrollIndicator={false} style={{ marginTop: 8 }}>
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            style={{ marginTop: 8 }}
+          >
             {showForm && (
               <View style={styles.formBox}>
                 <Text style={styles.formTitle}>
@@ -391,7 +396,7 @@ export function BusinessCatalogModal({
             )}
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

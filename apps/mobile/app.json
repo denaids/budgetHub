@@ -16,6 +16,7 @@
     },
     "android": {
       "package": "com.family.budgethub",
+      "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/brand/adaptive-icon-foreground.png",
         "backgroundColor": "#FFFFFF"

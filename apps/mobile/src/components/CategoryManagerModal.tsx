@@ -18,6 +18,7 @@ import {
   saveV2Category,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 const PRESET_GROUPS = [
   "Kebutuhan Pokok",
@@ -150,7 +151,8 @@ export function CategoryManagerModal({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <ScrollView contentContainerStyle={styles.container}>
+      <KeyboardAwareModalView style={{ backgroundColor: colors.background }}>
+        <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
         <View style={styles.headerRow}>
           <View style={{ flex: 1 }}>
             <Text style={styles.title}>Manajemen Kategori</Text>
@@ -278,6 +280,7 @@ export function CategoryManagerModal({
           </View>
         )}
       </ScrollView>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

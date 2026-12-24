@@ -24,6 +24,7 @@ import {
   recordBusinessCashClose,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 function formatRp(amount: number): string {
   const prefix = amount < 0 ? "-Rp " : "Rp ";
@@ -127,7 +128,7 @@ export function BusinessCashCloseModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.overlay}>
+      <KeyboardAwareModalView style={styles.overlay}>
         <View style={styles.card}>
           <View style={styles.headerRow}>
             <View style={{ flex: 1 }}>
@@ -139,7 +140,11 @@ export function BusinessCashCloseModal({
             </TouchableOpacity>
           </View>
 
-          <ScrollView showsVerticalScrollIndicator={false} style={{ marginTop: 10 }}>
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            style={{ marginTop: 10 }}
+          >
             <Text style={styles.label}>Pilih Akun Kas / QRIS / Bank</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               <View style={styles.chipRow}>
@@ -275,7 +280,7 @@ export function BusinessCashCloseModal({
             )}
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

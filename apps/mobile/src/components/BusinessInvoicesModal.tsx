@@ -28,6 +28,7 @@ import {
   softDeleteBusinessInvoice,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 function formatRp(amount: number): string {
   return `Rp ${Math.round(amount).toLocaleString("id-ID")}`;
@@ -187,7 +188,7 @@ export function BusinessInvoicesModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.overlay}>
+      <KeyboardAwareModalView style={styles.overlay}>
         <View style={styles.card}>
           <View style={styles.headerRow}>
             <View style={{ flex: 1 }}>
@@ -240,7 +241,11 @@ export function BusinessInvoicesModal({
             </TouchableOpacity>
           </View>
 
-          <ScrollView showsVerticalScrollIndicator={false} style={{ marginTop: 8 }}>
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            style={{ marginTop: 8 }}
+          >
             {showCreate && (
               <View style={styles.formBox}>
                 <View style={styles.filterRow}>
@@ -436,7 +441,7 @@ export function BusinessInvoicesModal({
             )}
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

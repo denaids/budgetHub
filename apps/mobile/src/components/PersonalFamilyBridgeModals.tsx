@@ -26,6 +26,7 @@ import {
   type V2TransactionRich,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 function formatRp(amount: number): string {
   return `Rp ${Math.round(amount).toLocaleString("id-ID")}`;
@@ -122,8 +123,8 @@ export function ContributeToFamilyModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <ScrollView contentContainerStyle={styles.scrollWrap}>
+      <KeyboardAwareModalView style={styles.backdrop}>
+        <ScrollView contentContainerStyle={styles.scrollWrap} keyboardShouldPersistTaps="handled">
           <View style={styles.card}>
             <Text style={styles.title}>Setor Dana Pribadi → Kas Keluarga</Text>
             <View style={styles.privacyBox}>
@@ -250,7 +251,7 @@ export function ContributeToFamilyModal({
             </View>
           </View>
         </ScrollView>
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }
@@ -353,8 +354,8 @@ export function SharePersonalTxToFamilyModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <View style={styles.backdrop}>
-        <ScrollView contentContainerStyle={styles.scrollWrap}>
+      <KeyboardAwareModalView style={styles.backdrop}>
+        <ScrollView contentContainerStyle={styles.scrollWrap} keyboardShouldPersistTaps="handled">
           <View style={styles.card}>
             <Text style={styles.title}>Catat Talangan / Bagikan ke Keluarga</Text>
             {transaction && (
@@ -475,7 +476,7 @@ export function SharePersonalTxToFamilyModal({
             </View>
           </View>
         </ScrollView>
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

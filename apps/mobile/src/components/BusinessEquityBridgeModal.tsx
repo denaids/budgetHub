@@ -17,6 +17,7 @@ import {
   withdrawPriveBusinessToPersonal,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 export interface BusinessEquityBridgeModalProps {
   visible: boolean;
@@ -112,9 +113,9 @@ export function BusinessEquityBridgeModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.overlay}>
+      <KeyboardAwareModalView style={styles.overlay}>
         <View style={styles.card}>
-          <ScrollView showsVerticalScrollIndicator={false}>
+          <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
             <Text style={styles.title}>
               {isCapitalIn ? "Setor Modal (Pribadi → Usaha)" : "Tarik Prive (Usaha → Pribadi)"}
             </Text>
@@ -216,7 +217,7 @@ export function BusinessEquityBridgeModal({
             </View>
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

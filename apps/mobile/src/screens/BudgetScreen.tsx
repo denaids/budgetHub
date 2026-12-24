@@ -29,6 +29,7 @@ import {
   type WorkspaceDashboardData,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "../components/KeyboardAwareModalView";
 
 const MONTH_NAMES = [
   "Januari",
@@ -456,7 +457,7 @@ export function BudgetScreen({
         animationType="fade"
         onRequestClose={() => setShowTplModal(false)}
       >
-        <View style={styles.modalBackdrop}>
+        <KeyboardAwareModalView style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <Text style={styles.cardTitle}>Terapkan Template Best Practice</Text>
             <Text style={styles.catGroup}>Penghasilan Bersih Bulanan (Rp)</Text>
@@ -491,7 +492,7 @@ export function BudgetScreen({
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+        </KeyboardAwareModalView>
       </Modal>
     </View>
   );

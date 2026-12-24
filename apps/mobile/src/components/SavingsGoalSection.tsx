@@ -21,6 +21,7 @@ import {
   type SavingsGoalRich,
 } from "../db/repositories";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 function formatRp(amount: number): string {
   return `Rp ${Math.round(amount).toLocaleString("id-ID")}`;
@@ -363,8 +364,8 @@ export function SavingsGoalSection({
         animationType="fade"
         onRequestClose={() => setGoalModalVisible(false)}
       >
-        <View style={styles.modalBackdrop}>
-          <ScrollView contentContainerStyle={styles.modalScroll}>
+        <KeyboardAwareModalView style={styles.modalBackdrop}>
+          <ScrollView contentContainerStyle={styles.modalScroll} keyboardShouldPersistTaps="handled">
             <View style={styles.modalCard}>
               <Text style={styles.modalTitle}>
                 {editingGoal ? "Edit Target Tabungan" : "Target Tabungan Baru"}
@@ -488,7 +489,7 @@ export function SavingsGoalSection({
               </View>
             </View>
           </ScrollView>
-        </View>
+        </KeyboardAwareModalView>
       </Modal>
 
       {/* Modal 2: Edit Saldo Tabungan */}
@@ -498,7 +499,7 @@ export function SavingsGoalSection({
         animationType="fade"
         onRequestClose={() => setBalanceModalGoal(null)}
       >
-        <View style={styles.modalBackdrop}>
+        <KeyboardAwareModalView style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>
               Edit Saldo: {balanceModalGoal?.name ?? ""}
@@ -600,7 +601,7 @@ export function SavingsGoalSection({
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+        </KeyboardAwareModalView>
       </Modal>
     </View>
   );

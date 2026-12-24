@@ -26,6 +26,7 @@ import {
   createWorkspaceSpreadsheetMobile,
 } from "../services/familySheetsV2Client";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 export interface WorkspaceManagerModalProps {
   visible: boolean;
@@ -190,7 +191,8 @@ export function WorkspaceManagerModal({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <ScrollView contentContainerStyle={styles.container}>
+      <KeyboardAwareModalView style={{ backgroundColor: colors.background }}>
+        <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
         <View style={styles.headerRow}>
           <View style={{ flex: 1 }}>
             <Text style={styles.title}>Kelola Ruang & GSheet</Text>
@@ -394,6 +396,7 @@ export function WorkspaceManagerModal({
           );
         })}
       </ScrollView>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

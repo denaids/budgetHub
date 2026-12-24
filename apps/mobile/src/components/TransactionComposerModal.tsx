@@ -38,6 +38,7 @@ import {
 import { defaultReceiptExtractionProvider } from "../services/geminiReceiptMobile";
 import { getIntegrationConfig } from "../services/integrationConfig";
 import { colors } from "../theme/colors";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 const PAYMENT_METHODS = ["CASH", "QRIS", "DEBIT", "TRANSFER", "CC"];
 
@@ -383,7 +384,8 @@ export function TransactionComposerModal({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <ScrollView contentContainerStyle={styles.container}>
+      <KeyboardAwareModalView style={{ backgroundColor: colors.background }}>
+        <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
         <View style={styles.headerRow}>
           <View>
             <Text style={styles.title}>
@@ -810,6 +812,7 @@ export function TransactionComposerModal({
           </TouchableOpacity>
         </View>
       </ScrollView>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }

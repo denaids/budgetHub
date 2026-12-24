@@ -29,6 +29,7 @@ import {
 } from "../db/repositories";
 import { colors } from "../theme/colors";
 import { BusinessCatalogModal } from "./BusinessCatalogModal";
+import { KeyboardAwareModalView } from "./KeyboardAwareModalView";
 
 const PAYMENT_METHODS = ["CASH", "QRIS", "DEBIT", "TRANSFER", "CC"];
 
@@ -353,7 +354,7 @@ export function BusinessSaleComposerModal({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <View style={styles.root}>
+      <KeyboardAwareModalView style={styles.root}>
         <View style={styles.header}>
           <View style={{ flex: 1 }}>
             <Text style={styles.title}>
@@ -836,7 +837,7 @@ export function BusinessSaleComposerModal({
           onClose={() => setShowCatalogManager(false)}
           onChanged={reloadCatalogOnly}
         />
-      </View>
+      </KeyboardAwareModalView>
     </Modal>
   );
 }
