@@ -1,44 +1,49 @@
-# Budget-Hub Family
+# Budget-Hub Family (Keuangan Pribadi, Keluarga & Ruang Usaha)
 
-Aplikasi keuangan pribadi & keluarga (**Android & iOS**) berbasis **Offline-First SQLite** dengan kolaborasi keluarga melalui **Google Sheets & Google Drive**, ekstraksi struk **Gemini Flash-Lite (BYOK)**, serta dukungan komplementer **Backend API & Telegram Bot**.
+Aplikasi mobile **local-first & standalone** (**Android & iOS**) untuk pencatatan, penganggaran, target tabungan, dan kolaborasi keuangan keluarga serta ruang usaha:
+**SQLite v2 Lokal (SSoT) → Multi-Workspace (`Pribadi`, `Keluarga`, `Ruang Usaha`) → Sinkronisasi Google Sheets v2 (`ChangeLog`) → Backup Terenkripsi & Bukti Struk di Google Drive → AI Scan Struk BYOK Gemini (`gemini-3.5-flash-lite`)**, dengan dukungan opsional **Backend REST API & Telegram Bot**.
 
-## Arsitektur Hybrid Monorepo
+## Struktur Monorepo
 
-- `apps/mobile` — Aplikasi Mobile **Standalone & Offline-First** (React Native + Expo + TypeScript + SQLite v2, schema v7):
-  - Multi-workspace: **Personal** (wajib, terisolasi lokal), **Family** (wajib, tersinkron via Google Sheets), serta **Business / Ruang Usaha** dinamis (dapat dibuat/diarsipkan dengan spreadsheet terpisah & direktori tersinkron via Family).
-  - Manajemen Akun (Kas, Bank, E-Wallet), Transaksi (`Income`, `Expense`, `Transfer`), Budget Bulanan, Target Tabungan, dan Laporan.
-  - Google OAuth 2.0 + PKCE native, Encrypted Drive Backup + Recovery Point, Append-only `ChangeLog` Sync + Conflict Review, dan Gemini OCR Draft-First.
-  - Fitur **Panduan** (kalkulator alokasi & 5 aturan emas keuangan keluarga) tetap dipertahankan; fitur *Revisi Semester (S2)* berstatus **Deprecated** (hanya arsip baca-saja untuk data lama).
-- `apps/api` — Backend REST API opsional (Hono + TypeScript) & **Telegram Bot** (grammY) untuk pencatatan struk/chat keluarga 24/7 via grup/chat Telegram.
-- `packages/shared` — Shared TypeScript types, skema Zod, template panduan finansial, kalkulasi domain, dan konstanta tab Google Sheets.
-- `docs/` — Dokumentasi teknis:
-  - [docs/architecture.md](docs/architecture.md) — Arsitektur hybrid (Mobile Standalone + Optional API/Telegram Bot).
-  - [docs/data-model.md](docs/data-model.md) — Model data SQLite v2 (Multi-Workspace, Accounts, Integer Money, Migrations).
-  - [docs/sync-protocol.md](docs/sync-protocol.md) — Protokol sinkronisasi offline, append-only `ChangeLog`, & resolusi konflik.
-  - [docs/security-privacy.md](docs/security-privacy.md) — Model ancaman, SecureStore, BYOK disclosure, & enkripsi backup.
-  - [docs/sheets-schema.md](docs/sheets-schema.md) — Skema Google Sheets (v2 Family Sync & v1 Legacy/Telegram Bot) + Google Drive.
-  - [docs/open-decisions.md](docs/open-decisions.md) — Catatan keputusan arsitektur, validasi teknis, dan risiko.
-  - [docs/api-contract.md](docs/api-contract.md) & [docs/telegram-commands.md](docs/telegram-commands.md) — Kontrak REST API & perintah Telegram Bot.
-  - [docs/family-budget-best-practices.md](docs/family-budget-best-practices.md), [docs/setup-guide.md](docs/setup-guide.md), [docs/deployment-guide.md](docs/deployment-guide.md).
+- `apps/mobile` — Aplikasi Mobile React Native + Expo (Android & iOS, standalone-capable, SQLite v2 `user_version = 8`, Google OAuth PKCE, BYOK Gemini OCR, tema **Budget Hub Family**).
+- `apps/api` — Backend REST API opsional (Hono + TypeScript), Telegram Bot (grammY), AI Receipt Parser (Gemini `gemini-3.5-flash-lite`), integrasi Google Sheets v1 & Google Drive.
+- `packages/shared` — Shared TypeScript types, validasi Zod, fungsi domain keuangan murni (`familyDomain.ts`, `workspaceDomain.ts`), panduan best practice, dan definisi skema Google Sheets.
+- `docs/` — Dokumentasi teknis lengkap:
+  - `docs/architecture.md` — Arsitektur local-first dual-mode, invarian domain keuangan, SQLite v2, keamanan, dan protokol sinkronisasi `ChangeLog`.
+  - `docs/sheets-schema.md` — Skema Google Sheets v2 (11 tab + 3 tab Akuntansi Ruang Usaha), skema Backend/Telegram v1, dan struktur folder Google Drive.
+  - `docs/api-contract.md` — Kontrak REST API opsional (`apps/api`).
+  - `docs/telegram-commands.md` — Spesifikasi perintah & alur upload foto struk Telegram Bot.
+  - `docs/family-budget-best-practices.md` — Panduan best practice alokasi & kesehatan keuangan keluarga.
+  - `docs/setup-guide.md` — Panduan setup Mobile Standalone (Google OAuth PKCE & BYOK Gemini) dan setup opsional Backend + Telegram Bot.
+  - `docs/deployment-guide.md` — Panduan build Android APK / iOS IPA via Expo EAS & deploy opsional backend 24/7 (Docker + Webhook).
+- `AGENTS.md` & `.agents/` — Pedoman, aturan domain keuangan, & workspace skills untuk AI coding agent (`AGENTS.md`, `apps/api/AGENTS.md`, `apps/mobile/AGENTS.md`).
 
 ## Quick Start
 
-1. Install dependencies:
-   ```bash
-   npm install
-   ```
-2. Build shared package & jalankan verifikasi:
-   ```bash
-   npm run build:shared
-   npm run typecheck
-   npm test
-   ```
-3. Jalankan aplikasi mobile (mode Standalone bekerja langsung tanpa server):
-   ```bash
-   npm run dev:mobile
-   ```
-4. *(Opsional)* Jalankan backend API + Telegram Bot (salin `.env.example` → `.env` terlebih dahulu):
+### 1. Install Dependencies
+```bash
+npm install
+```
+
+### 2. Jalankan Aplikasi Mobile (Standalone — Tanpa Server Backend)
+```bash
+npm run dev:mobile
+```
+Scan QR via Expo Go atau jalankan Development Build di Android/iOS. Konfigurasi Google OAuth Client ID, Google Sheets/Drive, dan BYOK Gemini API Key dapat diisi langsung melalui menu **Pengaturan** di dalam aplikasi (lihat `docs/setup-guide.md`).
+
+### 3. (Opsional) Jalankan Backend API & Telegram Bot
+1. Salin `.env.example` menjadi `.env` lalu lengkapi kredensial Service Account, Telegram Bot, dan Gemini API Key (lihat `docs/setup-guide.md`).
+2. Inisialisasi tab, header, dan kategori default Google Sheets v1 secara otomatis:
    ```bash
    npm run setup:sheets
+   ```
+3. Jalankan backend API + Telegram Bot (mode polling lokal):
+   ```bash
    npm run dev:api
    ```
+
+## Verifikasi Build & Pengujian
+
+```bash
+npm run build:shared && npm run build:api && npm run typecheck && npm test
+```

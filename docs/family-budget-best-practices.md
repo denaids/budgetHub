@@ -23,8 +23,8 @@ Panduan ini menjadi referensi standar di dalam fitur **Panduan** aplikasi mobile
    - Total seluruh cicilan rumah, kendaraan, dan kartu kredit tidak melebihi 30% penghasilan bersih.
 3. **Rasio Tabungan & Investasi (≥ 20%)**:
    - Sisihkan di awal gajian (*pay yourself first*), bukan menyisakan di akhir bulan.
-4. **Evaluasi Bulanan & Revisi Semester (Juni / Juli)**:
-   - Pantau indikator warna di dashboard (`< 75%` Hijau, `75–95%` Kuning, `> 95%` Merah).
-   - Pada pertengahan tahun, gunakan fitur **Revisi Semester** untuk realokasi pos Semester 2 tanpa menghapus `initial_amount`.
+4. **Evaluasi Bulanan & Penyesuaian Berkala**:
+   - Pantau indikator warna di dashboard (`< 75%` Hijau, `75–95%` Kuning, `> 95%` Merah) pada tab **Budget** dan **Reports**.
+   - Lakukan evaluasi berkala setiap bulan atau pertengahan tahun (Juni / Juli) dengan menyesuaikan target bulanan di periode berikutnya *(catatan: fitur legacy **Revisi Semester** kini bersifat arsip read-only di aplikasi mobile tanpa menghapus `initial_amount` pada data lama)*.
 5. **Transparansi Suami & Istri**:
-   - Gunakan Grup Telegram Keluarga untuk kirim foto struk harian sehingga kedua pasangan mendapat pembaruan realisasi secara real-time.
+   - Gunakan sinkronisasi **Workspace Keluarga (Google Sheets v2)** dan/atau Grup Telegram Keluarga (opsional) agar pasangan memiliki visibilitas realisasi yang sama secara real-time, sambil tetap menjaga privasi **Workspace Pribadi** masing-masing.

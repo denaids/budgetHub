@@ -1,4 +1,6 @@
-# Kontrak REST API — Budget-Hub
+# Kontrak REST API — Budget-Hub (`apps/api`)
+
+> **Catatan Arsitektur**: `apps/api` bersifat **opsional/pelengkap** untuk penggunaan **Telegram Bot** atau klien mobile dalam `mode: "backend"`. Aplikasi mobile default (`mode: "standalone"`) berkomunikasi langsung ke SQLite lokal serta Google Sheets/Drive/Gemini tanpa membutuhkan server ini.
 
 Base URL lokal: `http://localhost:4000`  
 Semua endpoint di bawah `/api/*` wajib menyertakan header autentikasi:
@@ -35,18 +37,18 @@ Mengecek status server dan kelengkapan konfigurasi environment.
 Mengambil daftar kategori aktif/non-aktif dari `master_categories`.
 
 ### `POST /api/categories`
-Menambahkan kategori baru.
+Menambahkan kategori baru (`201 Created`).
 
 ### `PATCH /api/categories/:categoryId`
 Memperbarui nama, grup, tipe, ikon, atau status aktif (`is_active`) kategori.
 
 ---
 
-## 3. Monitoring Realisasi (Core) *(Fase 1)*
+## 3. Monitoring Realisasi (Core)
 
 ### `GET /api/monitoring/summary`
 Query parameters:
-- `year` (wajib, contoh: `2026`)
+- `year` (default: tahun berjalan, integer `2020..2100`)
 - `month` (opsional, `1..12`)
 - `semester` (opsional, `S1` | `S2` — jika `month` kosong)
 
@@ -80,7 +82,7 @@ Query parameters:
 
 ---
 
-## 4. Perencanaan Anggaran (Planning) *(Fase 1 & 4)*
+## 4. Perencanaan Anggaran (Planning)
 
 ### `GET /api/plans?year=2026&month=12`
 Mengambil daftar alokasi budget pada periode tertentu.
@@ -90,42 +92,45 @@ Menyimpan atau memperbarui alokasi anggaran awal (`initial_amount`) secara massa
 
 ---
 
-## 5. Revisi Semester *(Fase 1 & 4)*
+## 5. Revisi Semester *(Legacy / Backward-Compatible)*
+
+> Fitur *Revisi Semester* telah **deprecated** di UI Mobile (hanya arsip read-only untuk data legacy), namun endpoint ini tetap dipertahankan untuk kompatibilitas mundur.
 
 ### `GET /api/revisions?year=2026&semester=S2`
 Mengambil histori revisi anggaran dari tab `budget_revisions`.
 
 ### `POST /api/revisions`
-Menerapkan revisi anggaran untuk kategori tertentu pada Semester 1 (`month 1..6`) atau Semester 2 (`month 7..12`):
-- Memperbarui kolom `revised_amount` & `effective_amount` di `budget_plans`.
+Menerapkan revisi anggaran untuk kategori tertentu pada Semester 1 (`month 1..6`) atau Semester 2 (`month 7..12`) (`201 Created`):
+- Memperbarui kolom `revised_amount` & `effective_amount` di `budget_plans` tanpa menimpa `initial_amount`.
 - Mencatat baris audit ke `budget_revisions` lengkap dengan `old_amount`, `new_amount`, `delta`, `reason`, dan `approved_by`.
 
 ---
 
-## 6. Realisasi & Upload Evident *(Fase 1 & 3)*
+## 6. Realisasi & Upload Evident
 
 ### `GET /api/transactions?year=2026&month=12&category_id=...`
 Mengambil daftar transaksi realisasi (diurutkan terbaru di atas).
 
 ### `POST /api/transactions`
-Menambahkan realisasi baru dari Mobile App (`multipart/form-data` jika menyertakan foto struk, atau `application/json` tanpa foto).
+Menambahkan realisasi baru (`multipart/form-data` jika menyertakan field file `receipt`, atau `application/json` tanpa foto).
 - Jika ada file foto, backend otomatis mengunggahnya ke Google Drive (`Budget-Hub-Evident/<YYYY>/<MM-Bulan>/`) sebelum menulis baris ke Google Sheets.
+- Idempoten melalui `createTransactionIdempotent`: mengembalikan `201 Created` untuk transaksi baru atau `200 OK` dengan `deduplicated: true` jika duplikat terdeteksi.
 
 ### `DELETE /api/transactions/:txId`
 Menghapus / membatalkan transaksi yang salah input.
 
 ### `GET /api/transactions/:txId/receipt`
-Proxy gambar evident struk dari Google Drive agar Mobile App dapat menampilkan pratinjau struk langsung tanpa perlu login akun Google.
+Proxy gambar evident struk dari Google Drive agar klien dapat menampilkan pratinjau struk langsung tanpa perlu login akun Google.
 
 ---
 
-## 7. Backup & Restore Snapshot (Offline & Ganti Perangkat)
+## 7. Backup & Restore Snapshot (v1 Sheets)
 
 ### `GET /api/backup/export`
-Mengekspor seluruh data Google Sheets (`master_categories`, `budget_plans`, `budget_revisions`, `transactions`) dalam format `BackupSnapshot` (JSON versi 1). Digunakan untuk arsip backup atau memulihkan database SQLite saat mengganti HP / reinstall aplikasi.
+Mengekspor seluruh data Google Sheets v1 (`master_categories`, `budget_plans`, `budget_revisions`, `transactions`) dalam format `BackupSnapshot` (`schema_version: 1`).
 
 ### `POST /api/backup/restore`
-Memulihkan snapshot JSON ke Google Sheets.
+Memulihkan snapshot JSON v1 ke Google Sheets.
 Body:
 ```json
 {
