@@ -10,11 +10,6 @@
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "icon": "./assets/brand/app-icon-1024.png",
-    "splash": {
-      "image": "./assets/brand/adaptive-icon-foreground.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#F8FAFC"
-    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.family.budgethub"
