@@ -1,5 +1,4 @@
 import type {
-  SyncConflictRecord,
   WorkspaceMember,
   WorkspaceRole,
 } from "@budget-hub/shared";
@@ -18,8 +17,9 @@ import {
   FAMILY_WORKSPACE_ID,
   addOrUpdateFamilyMember,
   updateWorkspaceMemberRole,
-  listUnresolvedConflicts,
+  listAllUnresolvedConflictsWithWorkspace,
   listWorkspaceMembers,
+  type SyncConflictWithWorkspace,
 } from "../db/repositories";
 import {
   getSyncStats,
@@ -44,9 +44,13 @@ function summarizePayload(json: string): string {
     const obj = JSON.parse(json) as Record<string, unknown>;
     const parts: string[] = [];
     if (obj.merchant) parts.push(`Toko: ${String(obj.merchant)}`);
+    if (obj.group_name) parts.push(String(obj.group_name));
     if (obj.name) parts.push(`Nama: ${String(obj.name)}`);
     if (typeof obj.amount === "number") {
       parts.push(`Rp ${obj.amount.toLocaleString("id-ID")}`);
+    }
+    if (typeof obj.opening_balance === "number") {
+      parts.push(`Saldo Awal: Rp ${obj.opening_balance.toLocaleString("id-ID")}`);
     }
     if (obj.transaction_date) parts.push(String(obj.transaction_date));
     if (obj.deleted_at) parts.push("[DIHAPUS]");
@@ -74,7 +78,8 @@ export function FamilyScreen({
   const [config, setConfig] = useState<IntegrationConfig | null>(null);
   const [syncStats, setSyncStats] = useState<ExtendedSyncStats | null>(null);
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
-  const [conflicts, setConflicts] = useState<SyncConflictRecord[]>([]);
+  const [conflicts, setConflicts] = useState<SyncConflictWithWorkspace[]>([]);
+  const [resolvingAll, setResolvingAll] = useState(false);
 
   const [newName, setNewName] = useState("");
   const [newEmail, setNewEmail] = useState("");
@@ -85,7 +90,7 @@ export function FamilyScreen({
       getIntegrationConfig(),
       getSyncStats(FAMILY_WORKSPACE_ID),
       listWorkspaceMembers(FAMILY_WORKSPACE_ID),
-      listUnresolvedConflicts(FAMILY_WORKSPACE_ID),
+      listAllUnresolvedConflictsWithWorkspace(),
     ]);
     setConfig(cfg);
     setSyncStats(stats);
@@ -137,6 +142,33 @@ export function FamilyScreen({
     await resolveSyncConflict({ conflictId, resolution: choice });
     await loadFamilyData();
     onDataChanged();
+  };
+
+  const handleResolveAllConflicts = (choice: "keep_local" | "accept_remote") => {
+    const label =
+      choice === "accept_remote" ? "Terima Semua Versi Cloud" : "Gunakan Semua Versi HP Ini";
+    Alert.alert(
+      label,
+      `Terapkan pilihan ini untuk seluruh ${conflicts.length} konflik yang tercatat?`,
+      [
+        { text: "Batal", style: "cancel" },
+        {
+          text: "Terapkan",
+          onPress: async () => {
+            setResolvingAll(true);
+            try {
+              for (const c of conflicts) {
+                await resolveSyncConflict({ conflictId: c.id, resolution: choice });
+              }
+              await loadFamilyData();
+              onDataChanged();
+            } finally {
+              setResolvingAll(false);
+            }
+          },
+        },
+      ]
+    );
   };
 
   return (
@@ -238,34 +270,59 @@ export function FamilyScreen({
             Tidak ada konflik perubahan antar perangkat saat ini.
           </Text>
         ) : (
-          conflicts.map((c) => (
-            <View key={c.id} style={styles.conflictBox}>
-              <Text style={styles.conflictHeader}>
-                Entitas: {c.entity_type.toUpperCase()} • Lokal v{c.local_revision} vs Remote v
-                {c.remote_revision}
-              </Text>
-              <Text style={styles.conflictDetail}>
-                Versi HP Ini: {summarizePayload(c.local_payload_json)}
-              </Text>
-              <Text style={styles.conflictDetail}>
-                Versi Cloud: {summarizePayload(c.remote_payload_json)}
-              </Text>
+          <>
+            {conflicts.length > 1 && (
               <View style={styles.row}>
                 <TouchableOpacity
-                  style={styles.keepLocalBtn}
-                  onPress={() => handleResolveConflict(c.id, "keep_local")}
+                  style={[styles.keepLocalBtn, resolvingAll && { opacity: 0.6 }]}
+                  disabled={resolvingAll}
+                  onPress={() => handleResolveAllConflicts("keep_local")}
                 >
-                  <Text style={styles.btnSmallWhite}>Gunakan Versi HP Ini</Text>
+                  <Text style={styles.btnSmallWhite}>Gunakan Semua HP Ini</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
-                  style={styles.acceptRemoteBtn}
-                  onPress={() => handleResolveConflict(c.id, "accept_remote")}
+                  style={[styles.acceptRemoteBtn, resolvingAll && { opacity: 0.6 }]}
+                  disabled={resolvingAll}
+                  onPress={() => handleResolveAllConflicts("accept_remote")}
                 >
-                  <Text style={styles.btnSmallPrimary}>Terima Versi Cloud</Text>
+                  <Text style={styles.btnSmallPrimary}>Terima Semua Cloud</Text>
                 </TouchableOpacity>
               </View>
-            </View>
-          ))
+            )}
+            {conflicts.map((c) => (
+              <View key={c.id} style={styles.conflictBox}>
+                <Text style={styles.conflictWorkspaceBadge}>
+                  Ruang: {c.workspace_name}
+                </Text>
+                <Text style={styles.conflictHeader}>
+                  Entitas: {c.entity_type.toUpperCase()} • Lokal v{c.local_revision} vs Remote v
+                  {c.remote_revision}
+                </Text>
+                <Text style={styles.conflictDetail}>
+                  Versi HP Ini: {summarizePayload(c.local_payload_json)}
+                </Text>
+                <Text style={styles.conflictDetail}>
+                  Versi Cloud: {summarizePayload(c.remote_payload_json)}
+                </Text>
+                <View style={styles.row}>
+                  <TouchableOpacity
+                    style={styles.keepLocalBtn}
+                    disabled={resolvingAll}
+                    onPress={() => handleResolveConflict(c.id, "keep_local")}
+                  >
+                    <Text style={styles.btnSmallWhite}>Gunakan Versi HP Ini</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.acceptRemoteBtn}
+                    disabled={resolvingAll}
+                    onPress={() => handleResolveConflict(c.id, "accept_remote")}
+                  >
+                    <Text style={styles.btnSmallPrimary}>Terima Versi Cloud</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ))}
+          </>
         )}
       </View>
 
@@ -401,6 +458,16 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     padding: 12,
     gap: 6,
+  },
+  conflictWorkspaceBadge: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: "#9A3412",
+    backgroundColor: "#FFEDD5",
+    alignSelf: "flex-start",
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
   },
   conflictHeader: { fontSize: 12, fontWeight: "700", color: "#991B1B" },
   conflictDetail: { fontSize: 11, color: "#7F1D1D" },

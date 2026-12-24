@@ -4,6 +4,7 @@ import {
   PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
   SavingsGoalSchema,
   V2TransactionSchema,
+  areSyncPayloadsSemanticallyEqual,
   buildOcrRecommendedNote,
   calculateAccountBalances,
   calculateCategoryBudgetProgress,
@@ -255,6 +256,66 @@ describe("Financial Domain Invariants", () => {
       remoteRevision: 2,
     });
     assert.equal(conflictPending.isConflict, true);
+
+    // Seeded default collision across two devices (same ID, rev 1 vs base 0 -> rev 1):
+    // semantically identical payloads must NOT raise false-positive conflicts
+    const localSeededAcc = JSON.stringify({
+      id: "ws-personal-default-acc-cash",
+      workspace_id: "ws-personal-default",
+      name: "Kas & Dompet Tunai",
+      type: "cash",
+      opening_balance: 0,
+      is_archived: 0,
+      created_at: "2026-12-24T12:00:00.000Z",
+      updated_at: "2026-12-24T12:00:00.000Z",
+      revision: 1,
+      origin_device_id: "device-b",
+      deleted_at: null,
+    });
+    const remoteSeededAcc = JSON.stringify({
+      id: "ws-personal-default-acc-cash",
+      workspace_id: "ws-personal-default",
+      name: "Kas & Dompet Tunai",
+      type: "cash",
+      opening_balance: 0,
+      is_archived: false,
+      created_at: "2026-12-20T08:00:00.000Z",
+      updated_at: "2026-12-20T08:00:00.000Z",
+      revision: 1,
+      origin_device_id: "device-a",
+      deleted_at: null,
+    });
+    const remoteModifiedAcc = JSON.stringify({
+      ...JSON.parse(remoteSeededAcc),
+      opening_balance: 500_000,
+    });
+
+    assert.equal(areSyncPayloadsSemanticallyEqual(localSeededAcc, remoteSeededAcc), true);
+    assert.equal(areSyncPayloadsSemanticallyEqual(localSeededAcc, remoteModifiedAcc), false);
+
+    const identicalSeedNoConflict = detectSyncConflict({
+      localExists: true,
+      localRevision: 1,
+      localHasPendingChange: false,
+      localDeletedAt: null,
+      remoteOperation: "upsert",
+      remoteBaseRevision: 0,
+      remoteRevision: 1,
+      payloadsSemanticallyEqual: true,
+    });
+    assert.equal(identicalSeedNoConflict.isConflict, false);
+
+    const modifiedSeedConflict = detectSyncConflict({
+      localExists: true,
+      localRevision: 1,
+      localHasPendingChange: false,
+      localDeletedAt: null,
+      remoteOperation: "upsert",
+      remoteBaseRevision: 0,
+      remoteRevision: 1,
+      payloadsSemanticallyEqual: false,
+    });
+    assert.equal(modifiedSeedConflict.isConflict, true);
 
     // Bounded backoff
     assert.ok(computeRetryBackoffMs(1, 0) >= 3000);

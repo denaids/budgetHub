@@ -1787,15 +1787,39 @@ export async function getWorkspaceDashboardData(params: {
   };
 }
 
+export type SyncConflictWithWorkspace = SyncConflictRecord & {
+  workspace_name: string;
+};
+
 export async function listUnresolvedConflicts(
-  workspaceId: string
+  workspaceId?: string
 ): Promise<SyncConflictRecord[]> {
   const db = await getDatabase();
+  if (workspaceId) {
+    return db.getAllAsync<SyncConflictRecord>(
+      `SELECT * FROM sync_conflicts
+       WHERE workspace_id = ? AND resolved_at IS NULL
+       ORDER BY detected_at DESC`,
+      [workspaceId]
+    );
+  }
   return db.getAllAsync<SyncConflictRecord>(
     `SELECT * FROM sync_conflicts
-     WHERE workspace_id = ? AND resolved_at IS NULL
-     ORDER BY detected_at DESC`,
-    [workspaceId]
+     WHERE resolved_at IS NULL
+     ORDER BY detected_at DESC`
+  );
+}
+
+export async function listAllUnresolvedConflictsWithWorkspace(): Promise<
+  SyncConflictWithWorkspace[]
+> {
+  const db = await getDatabase();
+  return db.getAllAsync<SyncConflictWithWorkspace>(
+    `SELECT c.*, COALESCE(w.name, c.workspace_id) AS workspace_name
+     FROM sync_conflicts c
+     LEFT JOIN workspaces w ON w.id = c.workspace_id
+     WHERE c.resolved_at IS NULL
+     ORDER BY c.detected_at DESC`
   );
 }
 

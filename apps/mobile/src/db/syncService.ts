@@ -9,6 +9,7 @@ import {
   V2CategorySchema,
   V2TransactionBaseSchema,
   WorkspaceDirectoryEntrySchema,
+  areSyncPayloadsSemanticallyEqual,
   computeRetryBackoffMs,
   detectSyncConflict,
   generateUuid,
@@ -812,6 +813,9 @@ export async function runFullSync(
         );
 
         const localState = await getLocalEntityState(ev.entityType, ev.entityId);
+        const payloadsSemanticallyEqual =
+          localState.exists &&
+          areSyncPayloadsSemanticallyEqual(localState.payloadJson, ev.payloadJson);
         const conflictCheck = detectSyncConflict({
           localExists: localState.exists,
           localRevision: localState.revision,
@@ -820,6 +824,7 @@ export async function runFullSync(
           remoteOperation: ev.operation,
           remoteBaseRevision: ev.baseRevision,
           remoteRevision: ev.revision,
+          payloadsSemanticallyEqual,
         });
 
         if (conflictCheck.isConflict) {
@@ -843,6 +848,8 @@ export async function runFullSync(
             ]
           );
           conflictsDetected += 1;
+        } else if (payloadsSemanticallyEqual && ev.revision <= localState.revision) {
+          // Semantically identical record (e.g. default seeded accounts/categories); no-op
         } else {
           try {
             await applyRemoteSyncEventToSqlite(ev);

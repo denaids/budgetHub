@@ -930,6 +930,74 @@ export function shouldEnqueueForWorkspace(
   return true;
 }
 
+const SYNC_NON_BUSINESS_KEYS = new Set([
+  "created_at",
+  "updated_at",
+  "origin_device_id",
+  "revision",
+  "actor_user_id",
+]);
+
+const SYNC_BOOLEAN_KEYS = new Set([
+  "is_archived",
+  "is_system",
+  "is_active",
+  "is_mandatory",
+]);
+
+function normalizeSyncValue(key: string, value: unknown): unknown {
+  if (SYNC_BOOLEAN_KEYS.has(key)) {
+    if (value === 1 || value === true) return true;
+    if (value === 0 || value === false) return false;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeSyncValue("", item));
+  }
+  if (value !== null && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const normalized: Record<string, unknown> = {};
+    for (const k of Object.keys(obj).sort()) {
+      if (SYNC_NON_BUSINESS_KEYS.has(k)) continue;
+      const v = obj[k];
+      if (v === undefined) continue;
+      normalized[k] = normalizeSyncValue(k, v);
+    }
+    return normalized;
+  }
+  return value;
+}
+
+/**
+ * Compares two sync payloads ignoring sync metadata (`created_at`, `updated_at`,
+ * `origin_device_id`, `revision`, `actor_user_id`) and SQLite 0/1 vs boolean differences.
+ * Used to avoid false-positive conflicts on identical seeded defaults across devices.
+ */
+export function areSyncPayloadsSemanticallyEqual(
+  localJson: string,
+  remoteJson: string
+): boolean {
+  try {
+    const localParsed = JSON.parse(localJson);
+    const remoteParsed = JSON.parse(remoteJson);
+    if (
+      !localParsed ||
+      !remoteParsed ||
+      typeof localParsed !== "object" ||
+      typeof remoteParsed !== "object" ||
+      Array.isArray(localParsed) ||
+      Array.isArray(remoteParsed)
+    ) {
+      return false;
+    }
+    return (
+      JSON.stringify(normalizeSyncValue("", localParsed)) ===
+      JSON.stringify(normalizeSyncValue("", remoteParsed))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function detectSyncConflict(params: {
   localExists: boolean;
   localRevision: number;
@@ -938,8 +1006,15 @@ export function detectSyncConflict(params: {
   remoteOperation: SyncEventOperation;
   remoteBaseRevision: number;
   remoteRevision: number;
+  payloadsSemanticallyEqual?: boolean;
 }): { isConflict: boolean; reason: string | null } {
   if (!params.localExists) {
+    return { isConflict: false, reason: null };
+  }
+
+  const localIsDeleted = params.localDeletedAt !== null;
+  const remoteIsDelete = params.remoteOperation === "delete";
+  if (params.payloadsSemanticallyEqual && localIsDeleted === remoteIsDelete) {
     return { isConflict: false, reason: null };
   }
 
