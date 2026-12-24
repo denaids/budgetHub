@@ -6,7 +6,7 @@ import {
 import type * as SQLite from "expo-sqlite";
 import { SQLITE_SCHEMA_STATEMENTS } from "./schema";
 
-export const CURRENT_DB_VERSION = 8;
+export const CURRENT_DB_VERSION = 9;
 
 export const DEFAULT_LOCAL_USER_ID = "usr-local-owner";
 export const PERSONAL_WORKSPACE_ID = "ws-personal-default";
@@ -784,5 +784,82 @@ export async function runDatabaseMigrations(db: SQLite.SQLiteDatabase): Promise<
     });
 
     await db.execAsync("PRAGMA user_version = 8;");
+  }
+
+  if (currentVersion < 9) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(`CREATE TABLE IF NOT EXISTS business_catalog_items (
+        id TEXT PRIMARY KEY NOT NULL,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('goods', 'service')) DEFAULT 'goods',
+        sku TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        unit_label TEXT NOT NULL DEFAULT 'pcs',
+        default_price INTEGER NOT NULL DEFAULT 0 CHECK (default_price >= 0),
+        default_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        origin_device_id TEXT NOT NULL DEFAULT 'local-device',
+        deleted_at TEXT
+      );`);
+      await db.execAsync(
+        "CREATE INDEX IF NOT EXISTS idx_biz_catalog_ws ON business_catalog_items (workspace_id, is_active, kind, name);"
+      );
+
+      const txCols = await db.getAllAsync<{ name: string }>("PRAGMA table_info(transactions);");
+      const txColSet = new Set(txCols.map((c) => c.name));
+      if (!txColSet.has("subtotal_amount")) {
+        await db.execAsync("ALTER TABLE transactions ADD COLUMN subtotal_amount INTEGER;");
+      }
+      if (!txColSet.has("discount_type")) {
+        await db.execAsync("ALTER TABLE transactions ADD COLUMN discount_type TEXT;");
+      }
+      if (!txColSet.has("discount_value")) {
+        await db.execAsync("ALTER TABLE transactions ADD COLUMN discount_value INTEGER;");
+      }
+      if (!txColSet.has("discount_amount")) {
+        await db.execAsync(
+          "ALTER TABLE transactions ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0;"
+        );
+      }
+
+      const itemCols = await db.getAllAsync<{ name: string }>(
+        "PRAGMA table_info(transaction_items);"
+      );
+      const itemColSet = new Set(itemCols.map((c) => c.name));
+      if (!itemColSet.has("catalog_item_id")) {
+        await db.execAsync(
+          "ALTER TABLE transaction_items ADD COLUMN catalog_item_id TEXT REFERENCES business_catalog_items(id) ON DELETE SET NULL;"
+        );
+      }
+      if (!itemColSet.has("item_kind")) {
+        await db.execAsync(
+          "ALTER TABLE transaction_items ADD COLUMN item_kind TEXT NOT NULL DEFAULT 'goods';"
+        );
+      }
+      if (!itemColSet.has("unit_label")) {
+        await db.execAsync(
+          "ALTER TABLE transaction_items ADD COLUMN unit_label TEXT NOT NULL DEFAULT 'pcs';"
+        );
+      }
+      if (!itemColSet.has("discount_type")) {
+        await db.execAsync("ALTER TABLE transaction_items ADD COLUMN discount_type TEXT;");
+      }
+      if (!itemColSet.has("discount_value")) {
+        await db.execAsync("ALTER TABLE transaction_items ADD COLUMN discount_value INTEGER;");
+      }
+      if (!itemColSet.has("discount_amount")) {
+        await db.execAsync(
+          "ALTER TABLE transaction_items ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0;"
+        );
+      }
+      if (!itemColSet.has("line_subtotal")) {
+        await db.execAsync("ALTER TABLE transaction_items ADD COLUMN line_subtotal INTEGER;");
+      }
+    });
+
+    await db.execAsync("PRAGMA user_version = 9;");
   }
 }

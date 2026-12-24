@@ -2,7 +2,11 @@ import { z } from "zod";
 import {
   IntegerRupiahSchema,
   PositiveRupiahSchema,
+  toIntegerRupiah,
   type Account,
+  type BusinessCatalogItem,
+  type BusinessItemKind,
+  type DiscountType,
   type V2Category,
   type V2Transaction,
 } from "./familyDomain.js";
@@ -308,8 +312,181 @@ export function calculateCashDiscrepancy(
 }
 
 // ---------------------------------------------------------------------------
+// Business Itemized Sale Calculation (Goods & Services + Item/Order Discounts)
+// ---------------------------------------------------------------------------
+
+export interface BusinessSaleLineInput {
+  catalogItemId?: string | null;
+  name: string;
+  itemKind?: BusinessItemKind;
+  unitLabel?: string;
+  quantityMilli: number;
+  unitPrice: number;
+  discountType?: DiscountType | null;
+  discountValue?: number | null;
+}
+
+export interface ComputedBusinessSaleLine {
+  catalog_item_id: string | null;
+  name: string;
+  item_kind: BusinessItemKind;
+  unit_label: string;
+  quantity_milli: number;
+  unit_price: number;
+  line_subtotal: number;
+  discount_type: DiscountType | null;
+  discount_value: number | null;
+  discount_amount: number;
+  line_total: number;
+}
+
+export interface BusinessSaleCalculationResult {
+  lines: ComputedBusinessSaleLine[];
+  gross_subtotal: number;
+  item_discount_total: number;
+  subtotal_after_item_discounts: number;
+  transaction_discount_type: DiscountType | null;
+  transaction_discount_value: number | null;
+  transaction_discount_amount: number;
+  total_discount: number;
+  grand_total: number;
+}
+
+/**
+ * Computes integer-rupiah discount amount clamped to [0, baseAmount].
+ * - `fixed`: integer rupiah value.
+ * - `percent`: integer percentage 0..100 applied with Math.round.
+ */
+export function computeDiscountRupiah(
+  baseAmount: number,
+  discountType: DiscountType | null | undefined,
+  discountValue: number | null | undefined
+): number {
+  const safeBase = Math.max(0, toIntegerRupiah(baseAmount));
+  if (!discountType || discountValue === null || discountValue === undefined || safeBase === 0) {
+    return 0;
+  }
+  const safeVal = Math.max(0, toIntegerRupiah(discountValue));
+  if (safeVal === 0) return 0;
+
+  if (discountType === "percent") {
+    const clampedPct = Math.min(100, safeVal);
+    return Math.min(safeBase, Math.round((safeBase * clampedPct) / 100));
+  }
+  return Math.min(safeBase, safeVal);
+}
+
+/**
+ * Formats integer quantity_milli (1000 = 1) concisely for Indonesian receipts.
+ */
+export function formatQuantityMilli(
+  quantityMilli: number | null | undefined,
+  unitLabel?: string | null
+): string {
+  const qty = quantityMilli && quantityMilli > 0 ? quantityMilli / 1000 : 1;
+  const qtyText = Number.isInteger(qty)
+    ? String(qty)
+    : qty.toLocaleString("id-ID", { maximumFractionDigits: 3 });
+  const unit = unitLabel?.trim();
+  return unit ? `${qtyText} ${unit}` : qtyText;
+}
+
+/**
+ * Pure deterministic integer-rupiah calculator for itemized business sales
+ * supporting goods & services plus both per-item and transaction-level discounts.
+ */
+export function calculateBusinessSaleTotals(params: {
+  lines: ReadonlyArray<BusinessSaleLineInput>;
+  transactionDiscountType?: DiscountType | null;
+  transactionDiscountValue?: number | null;
+}): BusinessSaleCalculationResult {
+  let grossSubtotal = 0;
+  let itemDiscountTotal = 0;
+  let subtotalAfterItemDiscounts = 0;
+
+  const computedLines: ComputedBusinessSaleLine[] = params.lines
+    .filter((l) => l.name.trim().length > 0)
+    .map((line) => {
+      const qtyMilli = Math.max(1, Math.round(line.quantityMilli));
+      const unitPrice = Math.max(0, toIntegerRupiah(line.unitPrice));
+      const lineSubtotal = Math.round((qtyMilli * unitPrice) / 1000);
+      const discType = line.discountType ?? null;
+      const rawDiscVal =
+        discType && line.discountValue !== null && line.discountValue !== undefined
+          ? Math.max(0, toIntegerRupiah(line.discountValue))
+          : null;
+      const normalizedDiscVal =
+        discType === "percent" && rawDiscVal !== null
+          ? Math.min(100, rawDiscVal)
+          : rawDiscVal;
+      const discAmt = computeDiscountRupiah(lineSubtotal, discType, normalizedDiscVal);
+      const lineTotal = Math.max(0, lineSubtotal - discAmt);
+
+      grossSubtotal += lineSubtotal;
+      itemDiscountTotal += discAmt;
+      subtotalAfterItemDiscounts += lineTotal;
+
+      return {
+        catalog_item_id: line.catalogItemId ?? null,
+        name: line.name.trim(),
+        item_kind: line.itemKind ?? "goods",
+        unit_label: line.unitLabel?.trim() || (line.itemKind === "service" ? "jasa" : "pcs"),
+        quantity_milli: qtyMilli,
+        unit_price: unitPrice,
+        line_subtotal: lineSubtotal,
+        discount_type: discAmt > 0 ? discType : null,
+        discount_value: discAmt > 0 ? normalizedDiscVal : null,
+        discount_amount: discAmt,
+        line_total: lineTotal,
+      };
+    });
+
+  const txDiscType = params.transactionDiscountType ?? null;
+  const rawTxDiscVal =
+    txDiscType &&
+    params.transactionDiscountValue !== null &&
+    params.transactionDiscountValue !== undefined
+      ? Math.max(0, toIntegerRupiah(params.transactionDiscountValue))
+      : null;
+  const normalizedTxDiscVal =
+    txDiscType === "percent" && rawTxDiscVal !== null
+      ? Math.min(100, rawTxDiscVal)
+      : rawTxDiscVal;
+  const txDiscountAmount = computeDiscountRupiah(
+    subtotalAfterItemDiscounts,
+    txDiscType,
+    normalizedTxDiscVal
+  );
+  const totalDiscount = itemDiscountTotal + txDiscountAmount;
+  const grandTotal = Math.max(0, subtotalAfterItemDiscounts - txDiscountAmount);
+
+  return {
+    lines: computedLines,
+    gross_subtotal: grossSubtotal,
+    item_discount_total: itemDiscountTotal,
+    subtotal_after_item_discounts: subtotalAfterItemDiscounts,
+    transaction_discount_type: txDiscountAmount > 0 ? txDiscType : null,
+    transaction_discount_value: txDiscountAmount > 0 ? normalizedTxDiscVal : null,
+    transaction_discount_amount: txDiscountAmount,
+    total_discount: totalDiscount,
+    grand_total: grandTotal,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Business Payment Receipt / Kwitansi Formatting
 // ---------------------------------------------------------------------------
+
+export interface BusinessReceiptLineItem {
+  name: string;
+  itemKind?: BusinessItemKind;
+  quantityMilli?: number | null;
+  unitLabel?: string | null;
+  unitPrice?: number | null;
+  lineSubtotal?: number | null;
+  discountAmount?: number;
+  lineTotal: number;
+}
 
 export interface BusinessReceiptData {
   businessName: string;
@@ -321,6 +498,12 @@ export interface BusinessReceiptData {
   paymentMethod: string;
   amount: number;
   note: string;
+  items?: ReadonlyArray<BusinessReceiptLineItem>;
+  subtotalAmount?: number | null;
+  itemDiscountTotal?: number;
+  transactionDiscountAmount?: number;
+  transactionDiscountLabel?: string | null;
+  totalDiscount?: number;
 }
 
 function escapeHtml(text: string): string {
@@ -331,6 +514,10 @@ function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function formatRpId(amount: number): string {
+  return `Rp ${Math.round(amount).toLocaleString("id-ID")}`;
+}
+
 export function buildBusinessReceiptNo(transactionId: string, transactionDate: string): string {
   const datePart = transactionDate.replace(/-/g, "").slice(0, 8) || "00000000";
   const idPart = transactionId.replace(/[^a-zA-Z0-9]/g, "").slice(-4).toUpperCase() || "0000";
@@ -338,10 +525,25 @@ export function buildBusinessReceiptNo(transactionId: string, transactionDate: s
 }
 
 export function formatBusinessReceiptText(data: BusinessReceiptData): string {
-  const formattedAmt = `Rp ${Math.round(data.amount).toLocaleString("id-ID")}`;
+  const formattedAmt = formatRpId(data.amount);
   const partyLabel = data.kind === "income" ? "Diterima dari" : "Dibayarkan ke";
-  const lines = [
-    `*KWITANSI / BUKTI PEMBAYARAN*`,
+  const items = data.items ?? [];
+  const hasItems = items.length > 0;
+  const itemDiscountSum =
+    data.itemDiscountTotal ?? items.reduce((s, it) => s + Math.max(0, Math.round(it.discountAmount ?? 0)), 0);
+  const txDiscountAmt = Math.max(0, Math.round(data.transactionDiscountAmount ?? 0));
+  const totalDiscount = data.totalDiscount ?? itemDiscountSum + txDiscountAmt;
+  const grossSubtotal =
+    data.subtotalAmount ??
+    (hasItems
+      ? items.reduce(
+          (s, it) => s + Math.round(it.lineSubtotal ?? it.lineTotal + (it.discountAmount ?? 0)),
+          0
+        )
+      : data.amount + totalDiscount);
+
+  const lines: string[] = [
+    hasItems ? `*STRUK PENJUALAN / KWITANSI*` : `*KWITANSI / BUKTI PEMBAYARAN*`,
     `${data.businessName}`,
     `No: ${data.receiptNo}`,
     `Tanggal: ${data.transactionDate}`,
@@ -349,17 +551,114 @@ export function formatBusinessReceiptText(data: BusinessReceiptData): string {
     `${partyLabel}: ${data.counterparty || "-"}`,
     `Keperluan: ${data.categoryName || "-"}`,
     `Metode: ${data.paymentMethod || "CASH"}`,
-    `Nominal: *${formattedAmt}*`,
-    ...(data.note ? [`Catatan: ${data.note}`] : []),
-    `--------------------------------`,
-    `Status: LUNAS`,
   ];
+
+  if (hasItems) {
+    lines.push(`--------------------------------`);
+    lines.push(`*Rincian Barang / Jasa:*`);
+    items.forEach((it, idx) => {
+      const kindTag = it.itemKind === "service" ? "Jasa" : "Barang";
+      const qtyStr = formatQuantityMilli(it.quantityMilli, it.unitLabel);
+      const unitPriceStr =
+        it.unitPrice !== null && it.unitPrice !== undefined ? formatRpId(it.unitPrice) : "";
+      lines.push(`${idx + 1}. ${it.name} [${kindTag}]`);
+      lines.push(
+        `   ${qtyStr}${unitPriceStr ? ` x ${unitPriceStr}` : ""} = ${formatRpId(it.lineTotal)}`
+      );
+      if ((it.discountAmount ?? 0) > 0) {
+        lines.push(`   Diskon item: -${formatRpId(it.discountAmount ?? 0)}`);
+      }
+    });
+    lines.push(`--------------------------------`);
+    lines.push(`Subtotal: ${formatRpId(grossSubtotal)}`);
+    if (itemDiscountSum > 0) {
+      lines.push(`Diskon Item: -${formatRpId(itemDiscountSum)}`);
+    }
+    if (txDiscountAmt > 0) {
+      const label = data.transactionDiscountLabel ? ` (${data.transactionDiscountLabel})` : "";
+      lines.push(`Diskon Transaksi${label}: -${formatRpId(txDiscountAmt)}`);
+    }
+    if (totalDiscount > 0) {
+      lines.push(`Total Hemat: ${formatRpId(totalDiscount)}`);
+    }
+    lines.push(`Total Bayar: *${formattedAmt}*`);
+  } else {
+    if (totalDiscount > 0) {
+      lines.push(`Subtotal: ${formatRpId(grossSubtotal)}`);
+      lines.push(`Diskon: -${formatRpId(totalDiscount)}`);
+    }
+    lines.push(`Nominal: *${formattedAmt}*`);
+  }
+
+  if (data.note) {
+    lines.push(`Catatan: ${data.note}`);
+  }
+  lines.push(`--------------------------------`);
+  lines.push(`Status: LUNAS`);
   return lines.join("\n");
 }
 
 export function buildBusinessReceiptHtml(data: BusinessReceiptData): string {
-  const formattedAmt = `Rp ${Math.round(data.amount).toLocaleString("id-ID")}`;
+  const formattedAmt = formatRpId(data.amount);
   const partyLabel = data.kind === "income" ? "Diterima Dari" : "Dibayarkan Kepada";
+  const items = data.items ?? [];
+  const hasItems = items.length > 0;
+  const itemDiscountSum =
+    data.itemDiscountTotal ?? items.reduce((s, it) => s + Math.max(0, Math.round(it.discountAmount ?? 0)), 0);
+  const txDiscountAmt = Math.max(0, Math.round(data.transactionDiscountAmount ?? 0));
+  const totalDiscount = data.totalDiscount ?? itemDiscountSum + txDiscountAmt;
+  const grossSubtotal =
+    data.subtotalAmount ??
+    (hasItems
+      ? items.reduce(
+          (s, it) => s + Math.round(it.lineSubtotal ?? it.lineTotal + (it.discountAmount ?? 0)),
+          0
+        )
+      : data.amount + totalDiscount);
+
+  const itemsHtml = hasItems
+    ? `<div class="items">
+      <div class="section-title">Rincian Barang &amp; Jasa</div>
+      ${items
+        .map((it) => {
+          const kindBadge = it.itemKind === "service" ? "Jasa" : "Barang";
+          const qtyStr = formatQuantityMilli(it.quantityMilli, it.unitLabel);
+          const unitStr =
+            it.unitPrice !== null && it.unitPrice !== undefined ? ` x ${formatRpId(it.unitPrice)}` : "";
+          const discRow =
+            (it.discountAmount ?? 0) > 0
+              ? `<div class="item-disc">Diskon item: -${escapeHtml(formatRpId(it.discountAmount ?? 0))}</div>`
+              : "";
+          return `<div class="item-row">
+            <div class="item-main">
+              <div class="item-name">${escapeHtml(it.name)} <span class="kind-pill">${kindBadge}</span></div>
+              <div class="item-sub">${escapeHtml(qtyStr)}${escapeHtml(unitStr)}</div>
+              ${discRow}
+            </div>
+            <div class="item-total">${escapeHtml(formatRpId(it.lineTotal))}</div>
+          </div>`;
+        })
+        .join("")}
+    </div>`
+    : "";
+
+  const summaryRowsHtml =
+    hasItems || totalDiscount > 0
+      ? `<div class="summary">
+          <div class="row"><span class="label">Subtotal</span><span class="val">${escapeHtml(formatRpId(grossSubtotal))}</span></div>
+          ${
+            itemDiscountSum > 0
+              ? `<div class="row"><span class="label">Diskon Item</span><span class="val disc">-${escapeHtml(formatRpId(itemDiscountSum))}</span></div>`
+              : ""
+          }
+          ${
+            txDiscountAmt > 0
+              ? `<div class="row"><span class="label">Diskon Transaksi${data.transactionDiscountLabel ? ` (${escapeHtml(data.transactionDiscountLabel)})` : ""}</span><span class="val disc">-${escapeHtml(formatRpId(txDiscountAmt))}</span></div>`
+              : ""
+          }
+        </div>`
+      : "";
+
   return `<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -373,11 +672,23 @@ export function buildBusinessReceiptHtml(data: BusinessReceiptData): string {
   .biz { font-size: 18px; font-weight: 700; color: #0f766e; }
   .title { font-size: 12px; font-weight: 700; color: #475569; letter-spacing: 0.5px; }
   .badge { background: #dcfce7; color: #15803d; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; }
-  .row { display: flex; justify-content: space-between; margin: 8px 0; font-size: 13px; }
+  .row { display: flex; justify-content: space-between; margin: 7px 0; font-size: 13px; }
   .label { color: #64748b; }
   .val { font-weight: 600; text-align: right; max-width: 60%; }
-  .total { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
+  .val.disc { color: #15803d; }
+  .items { margin-top: 12px; padding-top: 10px; border-top: 1px dashed #cbd5e1; }
+  .section-title { font-size: 11px; font-weight: 700; color: #475569; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 8px; }
+  .item-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 6px 0; border-bottom: 1px solid #f1f5f9; }
+  .item-main { flex: 1; }
+  .item-name { font-size: 13px; font-weight: 600; color: #0f172a; }
+  .kind-pill { font-size: 10px; font-weight: 600; color: #0f766e; background: #ccfbf1; padding: 1px 6px; border-radius: 999px; margin-left: 4px; }
+  .item-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+  .item-disc { font-size: 11px; color: #15803d; margin-top: 2px; }
+  .item-total { font-size: 13px; font-weight: 700; color: #0f172a; white-space: nowrap; }
+  .summary { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #cbd5e1; }
+  .total { margin-top: 12px; padding-top: 12px; border-top: 2px solid #0f766e; display: flex; justify-content: space-between; align-items: center; }
   .total-val { font-size: 20px; font-weight: 800; color: #0f172a; }
+  .savings { margin-top: 8px; background: #ecfdf5; color: #15803d; font-size: 12px; font-weight: 600; text-align: center; padding: 6px 10px; border-radius: 8px; }
   .footer { margin-top: 16px; font-size: 11px; color: #64748b; text-align: center; }
 </style>
 </head>
@@ -385,21 +696,24 @@ export function buildBusinessReceiptHtml(data: BusinessReceiptData): string {
   <div class="card">
     <div class="header">
       <div>
-        <div class="title">BUKTI PEMBAYARAN / KWITANSI</div>
+        <div class="title">${hasItems ? "STRUK PENJUALAN / KWITANSI" : "BUKTI PEMBAYARAN / KWITANSI"}</div>
         <div class="biz">${escapeHtml(data.businessName)}</div>
       </div>
       <span class="badge">LUNAS</span>
     </div>
-    <div class="row"><span class="label">No. Kwitansi</span><span class="val">${escapeHtml(data.receiptNo)}</span></div>
+    <div class="row"><span class="label">No. Struk</span><span class="val">${escapeHtml(data.receiptNo)}</span></div>
     <div class="row"><span class="label">Tanggal</span><span class="val">${escapeHtml(data.transactionDate)}</span></div>
     <div class="row"><span class="label">${partyLabel}</span><span class="val">${escapeHtml(data.counterparty || "-")}</span></div>
     <div class="row"><span class="label">Keperluan</span><span class="val">${escapeHtml(data.categoryName || "-")}</span></div>
     <div class="row"><span class="label">Metode Bayar</span><span class="val">${escapeHtml(data.paymentMethod || "CASH")}</span></div>
-    ${data.note ? `<div class="row"><span class="label">Catatan</span><span class="val">${escapeHtml(data.note)}</span></div>` : ""}
+    ${itemsHtml}
+    ${summaryRowsHtml}
     <div class="total">
-      <span class="label">Total Nominal</span>
+      <span class="label">${hasItems ? "Total Bayar" : "Total Nominal"}</span>
       <span class="total-val">${escapeHtml(formattedAmt)}</span>
     </div>
+    ${totalDiscount > 0 ? `<div class="savings">Total Hemat: ${escapeHtml(formatRpId(totalDiscount))}</div>` : ""}
+    ${data.note ? `<div class="row" style="margin-top:10px;"><span class="label">Catatan</span><span class="val">${escapeHtml(data.note)}</span></div>` : ""}
     <div class="footer">Dicatat melalui Budget-Hub Ruang Usaha</div>
   </div>
 </body>
@@ -407,13 +721,14 @@ export function buildBusinessReceiptHtml(data: BusinessReceiptData): string {
 }
 
 // ---------------------------------------------------------------------------
-// Business Accounting Google Sheets Format (LabaRugiBulanan, PiutangHutang, TutupKasir)
+// Business Accounting Google Sheets Format (LabaRugiBulanan, PiutangHutang, TutupKasir, KatalogUsaha)
 // ---------------------------------------------------------------------------
 
 export const BUSINESS_ACCOUNTING_SHEET_TABS = {
   PNL_MONTHLY: "LabaRugiBulanan",
   INVOICES: "PiutangHutang",
   CASH_CLOSES: "TutupKasir",
+  CATALOG: "KatalogUsaha",
 } as const;
 
 export const BUSINESS_ACCOUNTING_SHEET_HEADERS: Record<
@@ -453,6 +768,16 @@ export const BUSINESS_ACCOUNTING_SHEET_HEADERS: Record<
     "saldo_aktual",
     "selisih",
     "catatan",
+  ],
+  KatalogUsaha: [
+    "id",
+    "jenis",
+    "sku",
+    "nama",
+    "satuan",
+    "harga_default",
+    "aktif",
+    "updated_at",
   ],
 };
 
@@ -524,5 +849,22 @@ export function buildBusinessCashCloseSheetRows(
       c.actual_balance,
       c.discrepancy,
       c.note,
+    ]);
+}
+
+export function buildBusinessCatalogSheetRows(
+  items: ReadonlyArray<BusinessCatalogItem>
+): Array<Array<string | number>> {
+  return items
+    .filter((it) => !it.deleted_at)
+    .map((it) => [
+      it.id,
+      it.kind === "service" ? "Jasa" : "Barang",
+      it.sku,
+      it.name,
+      it.unit_label,
+      it.default_price,
+      it.is_active ? "TRUE" : "FALSE",
+      it.updated_at,
     ]);
 }

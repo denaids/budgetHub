@@ -145,6 +145,30 @@ export type V2TransactionSource = z.infer<typeof V2TransactionSourceSchema>;
 export const V2TransactionStatusSchema = z.enum(["posted", "draft"]);
 export type V2TransactionStatus = z.infer<typeof V2TransactionStatusSchema>;
 
+export const BusinessItemKindSchema = z.enum(["goods", "service"]);
+export type BusinessItemKind = z.infer<typeof BusinessItemKindSchema>;
+
+export const DiscountTypeSchema = z.enum(["fixed", "percent"]);
+export type DiscountType = z.infer<typeof DiscountTypeSchema>;
+
+export const BusinessCatalogItemSchema = z.object({
+  id: z.string().min(1),
+  workspace_id: z.string().min(1),
+  kind: BusinessItemKindSchema.default("goods"),
+  sku: z.string().default(""),
+  name: z.string().min(1).max(120),
+  unit_label: z.string().min(1).max(24).default("pcs"),
+  default_price: NonNegativeRupiahSchema.default(0),
+  default_category_id: z.string().nullable().default(null),
+  is_active: z.preprocess((v) => v === true || v === 1, z.boolean()).default(true),
+  created_at: z.string(),
+  updated_at: z.string(),
+  revision: z.number().int().positive().default(1),
+  origin_device_id: z.string().default("local-device"),
+  deleted_at: z.string().nullable().default(null),
+});
+export type BusinessCatalogItem = z.infer<typeof BusinessCatalogItemSchema>;
+
 export const TransactionItemSchema = z.object({
   id: z.string().min(1),
   transaction_id: z.string().min(1),
@@ -152,6 +176,13 @@ export const TransactionItemSchema = z.object({
   quantity_milli: z.number().int().positive().nullable().default(null),
   unit_price: NonNegativeRupiahSchema.nullable().default(null),
   line_total: NonNegativeRupiahSchema.nullable().default(null),
+  catalog_item_id: z.string().nullable().optional(),
+  item_kind: BusinessItemKindSchema.optional(),
+  unit_label: z.string().optional(),
+  discount_type: DiscountTypeSchema.nullable().optional(),
+  discount_value: z.number().int().nonnegative().nullable().optional(),
+  discount_amount: NonNegativeRupiahSchema.optional(),
+  line_subtotal: NonNegativeRupiahSchema.nullable().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 });
@@ -166,6 +197,10 @@ export const V2TransactionBaseSchema = z.object({
   category_id: z.string().min(1).nullable().default(null),
   savings_goal_id: z.string().min(1).nullable().default(null),
   amount: PositiveRupiahSchema,
+  subtotal_amount: NonNegativeRupiahSchema.nullable().optional(),
+  discount_type: DiscountTypeSchema.nullable().optional(),
+  discount_value: z.number().int().nonnegative().nullable().optional(),
+  discount_amount: NonNegativeRupiahSchema.optional(),
   transaction_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Tanggal harus YYYY-MM-DD"),
   merchant: z.string().default(""),
   note: z.string().default(""),
@@ -754,6 +789,10 @@ export const FAMILY_SHEET_V2_HEADERS: Record<
     "updated_at",
     "deleted_at",
     "savings_goal_id",
+    "subtotal_amount",
+    "discount_type",
+    "discount_value",
+    "discount_amount",
   ],
   TransactionItems: [
     "id",
@@ -763,6 +802,13 @@ export const FAMILY_SHEET_V2_HEADERS: Record<
     "unit_price",
     "line_total",
     "updated_at",
+    "catalog_item_id",
+    "item_kind",
+    "unit_label",
+    "discount_type",
+    "discount_value",
+    "discount_amount",
+    "line_subtotal",
   ],
   Budgets: [
     "id",
@@ -824,6 +870,7 @@ export const SyncEntityTypeSchema = z.enum([
   "budget_line",
   "savings_goal",
   "workspace",
+  "business_catalog_item",
 ]);
 export type SyncEntityType = z.infer<typeof SyncEntityTypeSchema>;
 
@@ -1126,6 +1173,7 @@ export const BackupV2SnapshotSchema = z.object({
   budget_lines: z.array(BudgetLineSchema).default([]),
   savings_goals: z.array(SavingsGoalSchema).default([]),
   goal_contributions: z.array(GoalContributionSchema).default([]),
+  business_catalog_items: z.array(BusinessCatalogItemSchema).default([]),
 });
 export type BackupV2Snapshot = z.infer<typeof BackupV2SnapshotSchema>;
 

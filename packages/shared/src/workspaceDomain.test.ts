@@ -4,19 +4,24 @@ import {
   BUSINESS_CAPITAL_IN_TAG,
   BUSINESS_PRIVE_OUT_TAG,
   BusinessCashCloseSchema,
+  BusinessCatalogItemSchema,
   BusinessInvoiceSchema,
   WorkspaceDirectoryEntrySchema,
   WorkspaceSchema,
   assertWorkspaceMutable,
   buildBusinessCashCloseSheetRows,
+  buildBusinessCatalogSheetRows,
   buildBusinessInvoiceSheetRows,
   buildBusinessMonthlyPnLRows,
   buildBusinessReceiptHtml,
   buildBusinessReceiptNo,
   calculateBusinessInvoiceSummary,
   calculateBusinessPnL,
+  calculateBusinessSaleTotals,
   calculateCashDiscrepancy,
+  computeDiscountRupiah,
   formatBusinessReceiptText,
+  formatQuantityMilli,
   getInvoiceRemainingAmount,
   isInvoiceOverdue,
   shouldEnqueueForWorkspace,
@@ -439,5 +444,133 @@ describe("Dynamic business workspaces & mandatory lock", () => {
     });
     const ccRows = buildBusinessCashCloseSheetRows([cc], [acc]);
     assert.deepEqual(ccRows[0], ["cc-1", "2026-12-23", "Kas Laci", 1_200_000, 1_200_000, 0, ""]);
+  });
+
+  it("calculates itemized business sales (goods & services) with per-item and order-level discounts in integer rupiah", () => {
+    assert.equal(computeDiscountRupiah(100_000, "fixed", 15_000), 15_000);
+    assert.equal(computeDiscountRupiah(100_000, "fixed", 150_000), 100_000);
+    assert.equal(computeDiscountRupiah(33_333, "percent", 15), 5_000);
+    assert.equal(formatQuantityMilli(1500, "kg"), "1,5 kg");
+    assert.equal(formatQuantityMilli(2000, "sesi"), "2 sesi");
+
+    const calc = calculateBusinessSaleTotals({
+      lines: [
+        {
+          catalogItemId: "cat-1",
+          name: "Biji Kopi Arabika",
+          itemKind: "goods",
+          unitLabel: "kg",
+          quantityMilli: 1500, // 1.5 kg * 120.000 = 180.000
+          unitPrice: 120_000,
+          discountType: "percent",
+          discountValue: 10, // -18.000 => 162.000
+        },
+        {
+          name: "Jasa Roasting Khusus",
+          itemKind: "service",
+          unitLabel: "sesi",
+          quantityMilli: 2000, // 2 sesi * 50.000 = 100.000
+          unitPrice: 50_000,
+          discountType: "fixed",
+          discountValue: 12_000, // -12.000 => 88.000
+        },
+      ],
+      transactionDiscountType: "percent",
+      transactionDiscountValue: 10, // 10% of (162.000 + 88.000 = 250.000) = 25.000
+    });
+
+    assert.equal(calc.gross_subtotal, 280_000);
+    assert.equal(calc.item_discount_total, 30_000);
+    assert.equal(calc.subtotal_after_item_discounts, 250_000);
+    assert.equal(calc.transaction_discount_amount, 25_000);
+    assert.equal(calc.total_discount, 55_000);
+    assert.equal(calc.grand_total, 225_000);
+    assert.equal(calc.lines[0]?.line_subtotal, 180_000);
+    assert.equal(calc.lines[0]?.line_total, 162_000);
+    assert.equal(calc.lines[1]?.item_kind, "service");
+    assert.equal(calc.lines[1]?.line_total, 88_000);
+  });
+
+  it("formats rich itemized customer receipts (text & HTML) with subtotal, item/order discounts, and total bayar", () => {
+    const receiptData = {
+      businessName: "Bengkel & Kopi <Sejahtera>",
+      receiptNo: "KW-20261224-ABCD",
+      transactionDate: "2026-12-24",
+      kind: "income" as const,
+      counterparty: "Ibu Sari",
+      categoryName: "Penjualan / Omzet",
+      paymentMethod: "QRIS",
+      amount: 225_000,
+      note: "Garansi 7 hari",
+      subtotalAmount: 280_000,
+      itemDiscountTotal: 30_000,
+      transactionDiscountAmount: 25_000,
+      transactionDiscountLabel: "10%",
+      totalDiscount: 55_000,
+      items: [
+        {
+          name: "Oli Mesin 1L",
+          itemKind: "goods" as const,
+          quantityMilli: 1500,
+          unitLabel: "liter",
+          unitPrice: 120_000,
+          lineSubtotal: 180_000,
+          discountAmount: 18_000,
+          lineTotal: 162_000,
+        },
+        {
+          name: "Jasa Servis Berkala",
+          itemKind: "service" as const,
+          quantityMilli: 2000,
+          unitLabel: "sesi",
+          unitPrice: 50_000,
+          lineSubtotal: 100_000,
+          discountAmount: 12_000,
+          lineTotal: 88_000,
+        },
+      ],
+    };
+
+    const text = formatBusinessReceiptText(receiptData);
+    assert.match(text, /STRUK PENJUALAN/);
+    assert.match(text, /Oli Mesin 1L \[Barang\]/);
+    assert.match(text, /Jasa Servis Berkala \[Jasa\]/);
+    assert.match(text, /Subtotal: Rp 280\.000/);
+    assert.match(text, /Diskon Item: -Rp 30\.000/);
+    assert.match(text, /Diskon Transaksi \(10%\): -Rp 25\.000/);
+    assert.match(text, /Total Hemat: Rp 55\.000/);
+    assert.match(text, /Total Bayar: \*Rp 225\.000\*/);
+
+    const html = buildBusinessReceiptHtml(receiptData);
+    assert.match(html, /&lt;Sejahtera&gt;/);
+    assert.match(html, /Oli Mesin 1L/);
+    assert.match(html, /Jasa Servis Berkala/);
+    assert.match(html, /Total Hemat: Rp 55\.000/);
+    assert.match(html, /Total Bayar/);
+
+    const catalogItem = BusinessCatalogItemSchema.parse({
+      id: "cat-item-1",
+      workspace_id: "ws-biz",
+      kind: "service",
+      sku: "SRV-01",
+      name: "Servis AC",
+      unit_label: "unit",
+      default_price: 75_000,
+      is_active: 1,
+      created_at: "2026-12-24T00:00:00Z",
+      updated_at: "2026-12-24T00:00:00Z",
+    });
+    assert.equal(catalogItem.is_active, true);
+    const catalogRows = buildBusinessCatalogSheetRows([catalogItem]);
+    assert.deepEqual(catalogRows[0], [
+      "cat-item-1",
+      "Jasa",
+      "SRV-01",
+      "Servis AC",
+      "unit",
+      75_000,
+      "TRUE",
+      "2026-12-24T00:00:00Z",
+    ]);
   });
 });

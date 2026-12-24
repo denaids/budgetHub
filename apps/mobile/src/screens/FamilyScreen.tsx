@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   Alert,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -27,6 +28,7 @@ import {
 } from "../db/syncService";
 import {
   getIntegrationConfig,
+  saveIntegrationConfig,
   type IntegrationConfig,
 } from "../services/integrationConfig";
 import { colors } from "../theme/colors";
@@ -194,6 +196,25 @@ export function FamilyScreen({
           <Text style={styles.errorText}>Error terakhir: {syncStats.last_error_message}</Text>
         )}
 
+        <View style={styles.autoSyncRow}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.statusVal}>
+              Auto-Sync Periodik ({config?.enableAutoSync ? `Aktif • ${config.autoSyncIntervalMinutes} mnt` : "Nonaktif / Manual"})
+            </Text>
+            <Text style={styles.metaText}>
+              Atur interval di Pengaturan atau nonaktifkan langsung dari sini.
+            </Text>
+          </View>
+          <Switch
+            value={Boolean(config?.enableAutoSync)}
+            onValueChange={async (val) => {
+              await saveIntegrationConfig({ enableAutoSync: val });
+              await loadFamilyData();
+              onDataChanged();
+            }}
+          />
+        </View>
+
         <TouchableOpacity
           style={[styles.syncBtn, syncing && { opacity: 0.6 }]}
           onPress={onTriggerSync}
@@ -355,6 +376,16 @@ const styles = StyleSheet.create({
   statusLabel: { fontSize: 11, color: colors.muted, fontWeight: "600" },
   statusVal: { fontSize: 12, fontWeight: "700", color: colors.text },
   metaText: { fontSize: 11, color: colors.muted },
+  autoSyncRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: colors.background,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
   errorText: { fontSize: 11, color: colors.danger },
   syncBtn: {
     backgroundColor: colors.primary,

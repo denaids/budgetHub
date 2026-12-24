@@ -16,6 +16,7 @@ import {
   View,
 } from "react-native";
 import { BusinessCashCloseModal } from "../components/BusinessCashCloseModal";
+import { BusinessCatalogModal } from "../components/BusinessCatalogModal";
 import { BusinessEquityBridgeModal } from "../components/BusinessEquityBridgeModal";
 import { BusinessInvoicesModal } from "../components/BusinessInvoicesModal";
 import { ContributeToFamilyModal } from "../components/PersonalFamilyBridgeModals";
@@ -47,6 +48,7 @@ interface HomeScreenProps {
   refreshTrigger: number;
   onSwitchWorkspace: (workspaceId: string) => void;
   onOpenQuickTransaction: (type: V2TransactionType, scanReceipt?: boolean) => void;
+  onOpenBusinessSale: () => void;
   onEditTransaction: (tx: V2TransactionRich) => void;
   onNavigateTab: (tab: "budget" | "activity" | "family") => void;
   onDataChanged: () => void;
@@ -58,6 +60,7 @@ export function HomeScreen({
   refreshTrigger,
   onSwitchWorkspace,
   onOpenQuickTransaction,
+  onOpenBusinessSale,
   onEditTransaction,
   onNavigateTab,
   onDataChanged,
@@ -70,6 +73,7 @@ export function HomeScreen({
   const [equityBridgeMode, setEquityBridgeMode] = useState<"capital_in" | "prive_out" | null>(null);
   const [showInvoicesModal, setShowInvoicesModal] = useState(false);
   const [showCashCloseModal, setShowCashCloseModal] = useState(false);
+  const [showCatalogModal, setShowCatalogModal] = useState(false);
   const [showWsManager, setShowWsManager] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -231,7 +235,21 @@ export function HomeScreen({
           </View>
           <View style={[styles.quickRow, { marginTop: 8, marginBottom: 0 }]}>
             <TouchableOpacity
-              style={[styles.bridgeBtn, { flex: 1, alignItems: "center", backgroundColor: "#0F766E" }]}
+              style={[styles.bridgeBtn, { flex: 1.2, alignItems: "center", backgroundColor: "#0F766E" }]}
+              onPress={onOpenBusinessSale}
+            >
+              <Text style={styles.bridgeBtnText}>🛒 Penjualan & Struk</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.bridgeBtn, { flex: 1, alignItems: "center", backgroundColor: "#0369A1" }]}
+              onPress={() => setShowCatalogModal(true)}
+            >
+              <Text style={styles.bridgeBtnText}>📦 Katalog Item</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={[styles.quickRow, { marginTop: 6, marginBottom: 0 }]}>
+            <TouchableOpacity
+              style={[styles.bridgeBtn, { flex: 1, alignItems: "center", backgroundColor: "#15803D" }]}
               onPress={() => setEquityBridgeMode("capital_in")}
             >
               <Text style={styles.bridgeBtnText}>⬇ Setor Modal</Text>
@@ -610,6 +628,15 @@ export function HomeScreen({
             loadDashboard();
             onDataChanged();
           }}
+        />
+      )}
+
+      {workspace.type === "business" && (
+        <BusinessCatalogModal
+          visible={showCatalogModal}
+          businessWorkspace={workspace}
+          onClose={() => setShowCatalogModal(false)}
+          onChanged={onDataChanged}
         />
       )}
 

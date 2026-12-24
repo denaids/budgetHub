@@ -18,8 +18,8 @@ Spreadsheet Keluarga (atau Spreadsheet Ruang Usaha terpisah) berisi 11 tab stand
 | `Members` | `id`, `workspace_id`, `user_id`, `display_name`, `email`, `role`, `status`, `joined_at`, `updated_at` | Daftar anggota workspace (`owner`/`admin`/`member`/`viewer`) |
 | `Accounts` | `id`, `workspace_id`, `name`, `type`, `opening_balance`, `is_archived`, `revision`, `updated_at`, `deleted_at` | Akun kas, bank, e-wallet (`cash`/`bank`/`ewallet`/`other`) |
 | `Categories` | `id`, `workspace_id`, `group_name`, `name`, `type`, `parent_id`, `icon`, `color`, `is_system`, `is_archived`, `revision`, `updated_at`, `deleted_at` | Kategori pemasukan/pengeluaran (`income`/`expense`) |
-| `Transactions` | `id`, `workspace_id`, `type`, `account_id`, `destination_account_id`, `category_id`, `amount`, `transaction_date`, `merchant`, `note`, `payment_method`, `payer_user_id`, `beneficiary_user_id`, `source`, `status`, `created_by_user_id`, `revision`, `origin_device_id`, `created_at`, `updated_at`, `deleted_at`, `savings_goal_id` | Buku besar transaksi (`income`/`expense`/`transfer`), revisi monotonik, & soft delete |
-| `TransactionItems` | `id`, `transaction_id`, `name`, `quantity_milli`, `unit_price`, `line_total`, `updated_at` | Rincian item struk per transaksi |
+| `Transactions` | `id`, `workspace_id`, `type`, `account_id`, `destination_account_id`, `category_id`, `amount`, `transaction_date`, `merchant`, `note`, `payment_method`, `payer_user_id`, `beneficiary_user_id`, `source`, `status`, `created_by_user_id`, `revision`, `origin_device_id`, `created_at`, `updated_at`, `deleted_at`, `savings_goal_id`, `subtotal_amount`, `discount_type`, `discount_value`, `discount_amount` | Buku besar transaksi (`income`/`expense`/`transfer`), ringkasan subtotal/diskon, revisi monotonik, & soft delete |
+| `TransactionItems` | `id`, `transaction_id`, `name`, `quantity_milli`, `unit_price`, `line_total`, `updated_at`, `catalog_item_id`, `item_kind`, `unit_label`, `discount_type`, `discount_value`, `discount_amount`, `line_subtotal` | Rincian item barang/jasa, qty, harga satuan, dan diskon item per transaksi |
 | `Budgets` | `id`, `workspace_id`, `name`, `period_type`, `period_start`, `period_end`, `revision`, `updated_at`, `deleted_at` | Periode anggaran bulanan |
 | `BudgetLines` | `id`, `budget_id`, `category_id`, `amount`, `notes`, `updated_at` | Target nominal per kategori dalam satu periode anggaran |
 | `SavingsGoals` | `id`, `workspace_id`, `name`, `target_amount`, `current_amount`, `target_date`, `linked_account_id`, `revision`, `updated_at`, `deleted_at` | Target tabungan & progres alokasi |
@@ -27,13 +27,14 @@ Spreadsheet Keluarga (atau Spreadsheet Ruang Usaha terpisah) berisi 11 tab stand
 | `ChangeLog` | `event_id`, `workspace_id`, `entity_type`, `entity_id`, `operation`, `revision`, `base_revision`, `origin_device_id`, `actor_user_id`, `occurred_at`, `schema_version`, `payload_json` | Event log append-only untuk sinkronisasi idempoten & deteksi konflik antar perangkat |
 
 ### Tab Tambahan Akuntansi Ruang Usaha (`BUSINESS_ACCOUNTING_SHEET_TABS`)
-Untuk workspace bertipe `business` (*Ruang Usaha*), aplikasi menyediakan 3 tab laporan akuntansi siap baca:
+Untuk workspace bertipe `business` (*Ruang Usaha*), aplikasi menyediakan 4 tab laporan & master usaha siap baca:
 
 | Tab | Header Kolom | Fungsi |
 | :--- | :--- | :--- |
 | `LabaRugiBulanan` | `bulan`, `omzet`, `hpp`, `laba_kotor`, `gross_margin_pct`, `opex`, `laba_bersih`, `net_margin_pct`, `setor_modal`, `tarik_prive`, `capex` | Ringkasan Laba Rugi (P&L) bulanan, margin, arus ekuitas, & CapEx |
 | `PiutangHutang` | `id`, `jenis`, `pihak`, `total`, `terbayar`, `sisa`, `tanggal_terbit`, `jatuh_tempo`, `status`, `catatan` | Daftar Piutang (*receivable*) & Hutang (*payable*) usaha |
 | `TutupKasir` | `id`, `tanggal`, `akun`, `saldo_sistem`, `saldo_aktual`, `selisih`, `catatan` | Histori Tutup Kasir Harian & rekonsiliasi selisih kas |
+| `KatalogUsaha` | `id`, `jenis`, `sku`, `nama`, `satuan`, `harga_default`, `aktif`, `updated_at` | Master katalog barang & jasa untuk pencatatan penjualan & struk |
 
 > **Isolasi Workspace Pribadi**: Data dari workspace `personal` tidak pernah ditulis ke Family Spreadsheet v2 (kecuali pengguna secara eksplisit menautkan Personal Spreadsheet terpisah).
 

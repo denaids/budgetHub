@@ -19,7 +19,7 @@ Setiap event di `sync_queue_v2` dan tab `ChangeLog` Google Sheets memiliki struk
 | :--- | :--- |
 | `eventId` | UUID unik event (kunci idempotensi) |
 | `workspaceId` | UUID workspace `family` atau `business` |
-| `entityType` | `account` \| `category` \| `transaction` \| `budget` \| `budget_line` \| `savings_goal` \| `workspace` |
+| `entityType` | `account` \| `category` \| `transaction` \| `budget` \| `budget_line` \| `savings_goal` \| `workspace` \| `business_catalog_item` |
 | `entityId` | UUID entitas |
 | `operation` | `upsert` \| `delete` (tombstone) |
 | `revision` | Integer revisi baru entitas (`base_revision + 1`) |
@@ -56,7 +56,12 @@ Setiap event di `sync_queue_v2` dan tab `ChangeLog` Google Sheets memiliki struk
    - Jika entitas lokal memiliki perubahan `pending` yang belum ter-push pada `entityId` yang sama, **atau**
    - `event.baseRevision < local.revision` (terjadi percabangan edit / delete-vs-update bersamaan):
    - Simpan kedua versi ke `sync_conflicts`, tandai status konflik, dan pertahankan record lokal terakhir yang valid sampai user memilih resolusi.
-5. Jika tidak konflik: terapkan perubahan ke SQLite secara atomik dan majukan `last_pulled_cursor`.
+5. Jika tidak konflik: terapkan perubahan ke SQLite secara atomik (termasuk mengganti `transaction_items` secara atomik bila event `transaction` membawa array `items`) dan majukan `last_pulled_cursor`.
+
+### D. Auto-Sync Periodik (Dapat Dinonaktifkan)
+- Aplikasi mobile mendukung **Auto-Sync Periodik** saat aplikasi berada di *foreground* (`AppState === "active"`) untuk workspace yang aktif dan terhubung Google Sheets (Keluarga, Usaha, atau Pribadi yang secara eksplisit terhubung Sheet khusus).
+- Pengguna dapat mengaktifkan/menonaktifkan fitur ini kapan saja melalui **Pengaturan** maupun tab **Family**, serta memilih interval (2, 5, 15, atau 30 menit; default 5 menit).
+- Auto-sync otomatis berhenti sementara bila status izin Google adalah `PERMISSION_EXPIRED` hingga pengguna melakukan login/izin ulang.
 
 ---
 

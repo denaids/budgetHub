@@ -2,10 +2,12 @@ import type {
   Account,
   BudgetLine,
   BusinessCashClose,
+  BusinessCatalogItem,
   BusinessInvoice,
   MonthlyBudget,
   SavingsGoal,
   SyncEventEnvelope,
+  TransactionItem,
   ValidatedOcrDraftResult,
   V2Category,
   V2Transaction,
@@ -47,11 +49,13 @@ export interface FamilySheetSnapshotProjection {
   accounts: Account[];
   categories: V2Category[];
   transactions: V2Transaction[];
+  transactionItems?: TransactionItem[];
   budgets: MonthlyBudget[];
   budgetLines: BudgetLine[];
   savingsGoals: SavingsGoal[];
   businessInvoices?: BusinessInvoice[];
   businessCashCloses?: BusinessCashClose[];
+  businessCatalogItems?: BusinessCatalogItem[];
 }
 
 export interface FamilySheetRepository {

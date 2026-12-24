@@ -5,6 +5,7 @@ import {
   BUSINESS_PRIVE_OUT_TAG,
   BudgetLineSchema,
   BusinessCashCloseSchema,
+  BusinessCatalogItemSchema,
   BusinessInvoiceSchema,
   MonthlyBudgetSchema,
   PERSONAL_TO_FAMILY_CONTRIBUTION_TAG,
@@ -31,10 +32,13 @@ import {
   type AccountType,
   type BudgetLine,
   type BusinessCashClose,
+  type BusinessCatalogItem,
   type BusinessInvoice,
   type BusinessInvoiceKind,
+  type BusinessItemKind,
   type CategoryBudgetProgressItem,
   type ConsolidatedLocalOverview,
+  type DiscountType,
   type MonthlyBudget,
   type PeriodCashflowSummary,
   type ReceiptRecord,
@@ -756,6 +760,14 @@ export async function listV2Transactions(params: {
     const parsed = V2TransactionSchema.parse({
       ...row,
       amount: toIntegerRupiah(row.amount),
+      subtotal_amount:
+        row.subtotal_amount !== null && row.subtotal_amount !== undefined
+          ? toIntegerRupiah(row.subtotal_amount)
+          : null,
+      discount_amount:
+        row.discount_amount !== null && row.discount_amount !== undefined
+          ? toIntegerRupiah(row.discount_amount)
+          : 0,
     });
     return {
       ...parsed,
@@ -775,10 +787,44 @@ export async function listV2Transactions(params: {
 
 export async function getTransactionItems(transactionId: string): Promise<TransactionItem[]> {
   const db = await getDatabase();
-  return db.getAllAsync<TransactionItem>(
+  const rows = await db.getAllAsync<TransactionItem>(
     "SELECT * FROM transaction_items WHERE transaction_id = ? ORDER BY created_at ASC",
     [transactionId]
   );
+  return rows.map((row) => ({
+    ...row,
+    unit_price:
+      row.unit_price !== null && row.unit_price !== undefined
+        ? toIntegerRupiah(row.unit_price)
+        : null,
+    line_total:
+      row.line_total !== null && row.line_total !== undefined
+        ? toIntegerRupiah(row.line_total)
+        : null,
+    line_subtotal:
+      row.line_subtotal !== null && row.line_subtotal !== undefined
+        ? toIntegerRupiah(row.line_subtotal)
+        : null,
+    discount_amount:
+      row.discount_amount !== null && row.discount_amount !== undefined
+        ? toIntegerRupiah(row.discount_amount)
+        : 0,
+    item_kind: row.item_kind === "service" ? "service" : "goods",
+    unit_label: row.unit_label || "pcs",
+  }));
+}
+
+export async function getV2TransactionById(
+  workspaceId: string,
+  txId: string
+): Promise<V2TransactionRich | null> {
+  const [list, items] = await Promise.all([
+    listV2Transactions({ workspaceId, status: "all" }),
+    getTransactionItems(txId),
+  ]);
+  const found = list.find((t) => t.id === txId);
+  if (!found) return null;
+  return { ...found, items };
 }
 
 async function syncTransactionSavingsGoalLinkInTx(params: {
@@ -886,6 +932,10 @@ export async function saveV2Transaction(params: {
   categoryId?: string | null;
   savingsGoalId?: string | null;
   amount: number;
+  subtotalAmount?: number | null;
+  discountType?: DiscountType | null;
+  discountValue?: number | null;
+  discountAmount?: number;
   transactionDate: string;
   merchant?: string;
   note?: string;
@@ -897,9 +947,16 @@ export async function saveV2Transaction(params: {
   localReceiptUri?: string | null;
   enableDriveUpload?: boolean;
   items?: ReadonlyArray<{
+    catalogItemId?: string | null;
     name: string;
+    itemKind?: BusinessItemKind;
+    unitLabel?: string;
     quantityMilli?: number | null;
     unitPrice?: number | null;
+    lineSubtotal?: number | null;
+    discountType?: DiscountType | null;
+    discountValue?: number | null;
+    discountAmount?: number;
     lineTotal?: number | null;
   }>;
 }): Promise<V2Transaction> {
@@ -914,6 +971,25 @@ export async function saveV2Transaction(params: {
     : null;
   const baseRevision = existing?.revision ?? 0;
 
+  const subtotalAmount =
+    params.subtotalAmount !== undefined
+      ? params.subtotalAmount !== null
+        ? toIntegerRupiah(params.subtotalAmount)
+        : null
+      : (existing?.subtotal_amount ?? null);
+  const discountType =
+    params.discountType !== undefined ? params.discountType : (existing?.discount_type ?? null);
+  const discountValue =
+    params.discountValue !== undefined
+      ? params.discountValue !== null
+        ? toIntegerRupiah(params.discountValue)
+        : null
+      : (existing?.discount_value ?? null);
+  const discountAmount =
+    params.discountAmount !== undefined
+      ? toIntegerRupiah(params.discountAmount)
+      : (existing?.discount_amount ?? 0);
+
   const tx = V2TransactionSchema.parse({
     id: existing?.id ?? params.id ?? generateUuid(),
     workspace_id: ws.id,
@@ -923,6 +999,10 @@ export async function saveV2Transaction(params: {
     category_id: params.categoryId ?? null,
     savings_goal_id: params.type === "transfer" ? (params.savingsGoalId ?? null) : null,
     amount: toIntegerRupiah(params.amount),
+    subtotal_amount: subtotalAmount,
+    discount_type: discountAmount > 0 ? discountType : null,
+    discount_value: discountAmount > 0 ? discountValue : null,
+    discount_amount: discountAmount,
     transaction_date: params.transactionDate,
     merchant: (params.merchant ?? "").trim(),
     note: (params.note ?? "").trim(),
@@ -943,10 +1023,11 @@ export async function saveV2Transaction(params: {
     await db.runAsync(
       `INSERT OR REPLACE INTO transactions (
         id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
-        amount, transaction_date, merchant, note, payment_method,
+        amount, subtotal_amount, discount_type, discount_value, discount_amount,
+        transaction_date, merchant, note, payment_method,
         payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
         created_at, updated_at, revision, origin_device_id, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       [
         tx.id,
         tx.workspace_id,
@@ -956,6 +1037,10 @@ export async function saveV2Transaction(params: {
         tx.category_id,
         tx.savings_goal_id,
         tx.amount,
+        tx.subtotal_amount ?? null,
+        tx.discount_type ?? null,
+        tx.discount_value ?? null,
+        tx.discount_amount ?? 0,
         tx.transaction_date,
         tx.merchant,
         tx.note,
@@ -981,29 +1066,78 @@ export async function saveV2Transaction(params: {
       now,
     });
 
-    if (params.items) {
+    let persistedItems: TransactionItem[] | undefined;
+    if (params.items !== undefined) {
+      persistedItems = [];
       await db.runAsync("DELETE FROM transaction_items WHERE transaction_id = ?", [tx.id]);
       for (const item of params.items) {
         if (!item.name.trim()) continue;
+        const itemId = generateUuid();
+        const qtyMilli = item.quantityMilli ?? null;
+        const unitPrice =
+          item.unitPrice !== null && item.unitPrice !== undefined
+            ? toIntegerRupiah(item.unitPrice)
+            : null;
+        const lineTotal =
+          item.lineTotal !== null && item.lineTotal !== undefined
+            ? toIntegerRupiah(item.lineTotal)
+            : null;
+        const lineSubtotal =
+          item.lineSubtotal !== null && item.lineSubtotal !== undefined
+            ? toIntegerRupiah(item.lineSubtotal)
+            : lineTotal;
+        const itemDiscAmt =
+          item.discountAmount !== undefined ? toIntegerRupiah(item.discountAmount) : 0;
+        const itemDiscType = itemDiscAmt > 0 ? (item.discountType ?? null) : null;
+        const itemDiscVal =
+          itemDiscAmt > 0 && item.discountValue !== null && item.discountValue !== undefined
+            ? toIntegerRupiah(item.discountValue)
+            : null;
+        const itemKind: BusinessItemKind = item.itemKind === "service" ? "service" : "goods";
+        const unitLabel = item.unitLabel?.trim() || (itemKind === "service" ? "jasa" : "pcs");
+        const catalogItemId = item.catalogItemId ?? null;
+
         await db.runAsync(
           `INSERT INTO transaction_items (
-            id, transaction_id, name, quantity_milli, unit_price, line_total, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, transaction_id, name, quantity_milli, unit_price, line_total,
+            catalog_item_id, item_kind, unit_label, discount_type, discount_value, discount_amount, line_subtotal,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
-            generateUuid(),
+            itemId,
             tx.id,
             item.name.trim(),
-            item.quantityMilli ?? null,
-            item.unitPrice !== null && item.unitPrice !== undefined
-              ? toIntegerRupiah(item.unitPrice)
-              : null,
-            item.lineTotal !== null && item.lineTotal !== undefined
-              ? toIntegerRupiah(item.lineTotal)
-              : null,
+            qtyMilli,
+            unitPrice,
+            lineTotal,
+            catalogItemId,
+            itemKind,
+            unitLabel,
+            itemDiscType,
+            itemDiscVal,
+            itemDiscAmt,
+            lineSubtotal,
             now,
             now,
           ]
         );
+        persistedItems.push({
+          id: itemId,
+          transaction_id: tx.id,
+          name: item.name.trim(),
+          quantity_milli: qtyMilli,
+          unit_price: unitPrice,
+          line_total: lineTotal,
+          catalog_item_id: catalogItemId,
+          item_kind: itemKind,
+          unit_label: unitLabel,
+          discount_type: itemDiscType,
+          discount_value: itemDiscVal,
+          discount_amount: itemDiscAmt,
+          line_subtotal: lineSubtotal,
+          created_at: now,
+          updated_at: now,
+        });
       }
     }
 
@@ -1037,7 +1171,7 @@ export async function saveV2Transaction(params: {
       );
     }
 
-    // Never sync unconfirmed OCR drafts; only posted records enter Family sync queue
+    // Never sync unconfirmed OCR drafts; only posted records enter Family/Business sync queue
     if (tx.status === "posted") {
       await enqueueFamilySyncEventInTx({
         workspaceId: ws.id,
@@ -1047,7 +1181,7 @@ export async function saveV2Transaction(params: {
         operation: "upsert",
         revision: tx.revision,
         baseRevision,
-        payload: tx,
+        payload: persistedItems !== undefined ? { ...tx, items: persistedItems } : tx,
         now,
       });
     }
@@ -3275,4 +3409,220 @@ export async function recordBusinessCashClose(params: {
     origin_device_id: deviceId,
     deleted_at: null,
   });
+}
+
+// ---------------------------------------------------------------------------
+// 12. Business Catalog Items (Master Barang & Jasa per Ruang Usaha)
+// ---------------------------------------------------------------------------
+
+interface RawCatalogItemRow {
+  id: string;
+  workspace_id: string;
+  kind: BusinessItemKind;
+  sku: string;
+  name: string;
+  unit_label: string;
+  default_price: number;
+  default_category_id: string | null;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+  revision: number;
+  origin_device_id: string;
+  deleted_at: string | null;
+}
+
+function mapRawCatalogItem(row: RawCatalogItemRow): BusinessCatalogItem {
+  return BusinessCatalogItemSchema.parse({
+    ...row,
+    default_price: toIntegerRupiah(row.default_price),
+    is_active: row.is_active === 1,
+  });
+}
+
+export async function listBusinessCatalogItems(
+  workspaceId: string,
+  includeInactive = false
+): Promise<BusinessCatalogItem[]> {
+  const db = await getDatabase();
+  const activeFilter = includeInactive ? "" : "AND is_active = 1";
+  const rows = await db.getAllAsync<RawCatalogItemRow>(
+    `SELECT * FROM business_catalog_items
+     WHERE workspace_id = ? AND deleted_at IS NULL ${activeFilter}
+     ORDER BY is_active DESC, kind ASC, name ASC`,
+    [workspaceId]
+  );
+  return rows.map(mapRawCatalogItem);
+}
+
+export async function saveBusinessCatalogItem(params: {
+  id?: string;
+  workspaceId: string;
+  kind: BusinessItemKind;
+  sku?: string;
+  name: string;
+  unitLabel?: string;
+  defaultPrice: number;
+  defaultCategoryId?: string | null;
+  isActive?: boolean;
+}): Promise<BusinessCatalogItem> {
+  const ws = await getWorkspaceById(params.workspaceId);
+  if (ws.type !== "business" || ws.deleted_at) {
+    throw new Error("Katalog barang/jasa hanya tersedia pada Ruang Usaha aktif.");
+  }
+
+  const cleanName = params.name.trim();
+  if (!cleanName) {
+    throw new Error("Nama barang/jasa wajib diisi.");
+  }
+
+  const db = await getDatabase();
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+
+  const existing = params.id
+    ? await db.getFirstAsync<RawCatalogItemRow>(
+        "SELECT * FROM business_catalog_items WHERE id = ? AND workspace_id = ?",
+        [params.id, ws.id]
+      )
+    : null;
+  const baseRevision = existing?.revision ?? 0;
+
+  const item = BusinessCatalogItemSchema.parse({
+    id: existing?.id ?? params.id ?? generateUuid(),
+    workspace_id: ws.id,
+    kind: params.kind,
+    sku: (params.sku ?? existing?.sku ?? "").trim(),
+    name: cleanName,
+    unit_label:
+      params.unitLabel?.trim() ||
+      existing?.unit_label ||
+      (params.kind === "service" ? "jasa" : "pcs"),
+    default_price: Math.max(0, toIntegerRupiah(params.defaultPrice)),
+    default_category_id:
+      params.defaultCategoryId !== undefined
+        ? params.defaultCategoryId
+        : (existing?.default_category_id ?? null),
+    is_active: params.isActive ?? (existing ? existing.is_active === 1 : true),
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+    revision: baseRevision + 1,
+    origin_device_id: deviceId,
+    deleted_at: null,
+  });
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO business_catalog_items (
+        id, workspace_id, kind, sku, name, unit_label, default_price, default_category_id,
+        is_active, created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        item.id,
+        item.workspace_id,
+        item.kind,
+        item.sku,
+        item.name,
+        item.unit_label,
+        item.default_price,
+        item.default_category_id,
+        item.is_active ? 1 : 0,
+        item.created_at,
+        item.updated_at,
+        item.revision,
+        item.origin_device_id,
+      ]
+    );
+
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "business_catalog_item",
+      entityId: item.id,
+      operation: "upsert",
+      revision: item.revision,
+      baseRevision,
+      payload: item,
+      now,
+    });
+
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: existing ? "business_catalog.update" : "business_catalog.create",
+      entityType: "business_catalog_item",
+      entityId: item.id,
+      now,
+    });
+  });
+
+  return item;
+}
+
+export async function deleteOrArchiveBusinessCatalogItem(
+  workspaceId: string,
+  itemId: string
+): Promise<{ action: "archived" | "deleted" }> {
+  const db = await getDatabase();
+  const existing = await db.getFirstAsync<RawCatalogItemRow>(
+    "SELECT * FROM business_catalog_items WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+    [itemId, workspaceId]
+  );
+  if (!existing) throw new Error("Item katalog tidak ditemukan.");
+
+  const refRow = await db.getFirstAsync<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM transaction_items WHERE catalog_item_id = ?",
+    [itemId]
+  );
+  if ((refRow?.c ?? 0) > 0) {
+    await saveBusinessCatalogItem({
+      id: existing.id,
+      workspaceId,
+      kind: existing.kind,
+      sku: existing.sku,
+      name: existing.name,
+      unitLabel: existing.unit_label,
+      defaultPrice: existing.default_price,
+      defaultCategoryId: existing.default_category_id,
+      isActive: false,
+    });
+    return { action: "archived" };
+  }
+
+  const ws = await getWorkspaceById(workspaceId);
+  const deviceId = await getOrCreateDeviceId();
+  const user = await getCurrentUser();
+  const now = new Date().toISOString();
+  const nextRev = existing.revision + 1;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE business_catalog_items SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+      [now, nextRev, now, itemId]
+    );
+    await enqueueFamilySyncEventInTx({
+      workspaceId: ws.id,
+      workspaceType: ws.type,
+      entityType: "business_catalog_item",
+      entityId: itemId,
+      operation: "delete",
+      revision: nextRev,
+      baseRevision: existing.revision,
+      payload: { id: itemId, deleted_at: now, revision: nextRev },
+      now,
+    });
+    await appendAuditLogInTx({
+      workspaceId: ws.id,
+      actorUserId: user.id,
+      deviceId,
+      action: "business_catalog.delete",
+      entityType: "business_catalog_item",
+      entityId: itemId,
+      now,
+    });
+  });
+
+  return { action: "deleted" };
 }

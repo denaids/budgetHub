@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  BackupV2SnapshotSchema,
   SyncEventEnvelopeSchema,
   detectSyncConflict,
   validateOcrDraft,
@@ -92,5 +93,33 @@ describe("Sync Envelope & Untrusted OCR Parsing", () => {
     });
     assert.deepEqual(missingFieldsRes.missingFields, ["merchant", "transactionDate"]);
     assert.equal(missingFieldsRes.draft.total, 45000);
+  });
+
+  it("accepts business_catalog_item sync events and legacy v2 backup snapshots without catalog array", () => {
+    const catalogEnv = SyncEventEnvelopeSchema.safeParse({
+      eventId: "33333333-3333-4333-8333-333333333333",
+      workspaceId: "ws-biz-1",
+      entityType: "business_catalog_item",
+      entityId: "44444444-4444-4444-8444-444444444444",
+      operation: "upsert",
+      revision: 1,
+      baseRevision: 0,
+      originDeviceId: "dev-1",
+      actorUserId: "usr-1",
+      occurredAt: "2026-12-24T01:00:00Z",
+      schemaVersion: 2,
+      payloadJson: '{"id":"44444444-4444-4444-8444-444444444444","name":"Kopi Susu","kind":"goods"}',
+    });
+    assert.equal(catalogEnv.success, true);
+
+    const legacySnapshot = BackupV2SnapshotSchema.parse({
+      schema_version: 2,
+      created_at: "2026-12-20T00:00:00Z",
+      workspaces: [],
+      accounts: [],
+      categories: [],
+      transactions: [],
+    });
+    assert.deepEqual(legacySnapshot.business_catalog_items, []);
   });
 });

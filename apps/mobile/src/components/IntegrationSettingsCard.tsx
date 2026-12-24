@@ -30,6 +30,8 @@ import { runHealthCheck, type HealthCheckItem } from "../services/healthCheck";
 import { buildInviteLink, isValidEmail, parseInviteLink } from "../services/inviteLink";
 import { recordInvitedMember } from "../services/inviteActions";
 import {
+  AUTO_SYNC_INTERVAL_OPTIONS,
+  DEFAULT_AUTO_SYNC_INTERVAL_MINUTES,
   getIntegrationConfig,
   saveIntegrationConfig,
   type AppLanguage,
@@ -51,6 +53,10 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
   const [googleUserSubject, setGoogleUserSubject] = useState("");
   const [useFullDriveScope, setUseFullDriveScope] = useState(false);
   const [enableDriveReceiptUpload, setEnableDriveReceiptUpload] = useState(false);
+  const [enableAutoSync, setEnableAutoSync] = useState(true);
+  const [autoSyncIntervalMinutes, setAutoSyncIntervalMinutes] = useState<number>(
+    DEFAULT_AUTO_SYNC_INTERVAL_MINUTES
+  );
   const [language, setLanguage] = useState<AppLanguage>("id");
 
   const [geminiApiKey, setGeminiApiKey] = useState("");
@@ -94,6 +100,8 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
     setGoogleUserSubject(cfg.googleUserSubject);
     setUseFullDriveScope(cfg.useFullDriveScope);
     setEnableDriveReceiptUpload(cfg.enableDriveReceiptUpload);
+    setEnableAutoSync(cfg.enableAutoSync);
+    setAutoSyncIntervalMinutes(cfg.autoSyncIntervalMinutes);
     setLanguage(cfg.language);
     setGeminiApiKey(cfg.geminiApiKey);
     setGeminiModel(cfg.geminiModel);
@@ -145,6 +153,8 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
         googleDriveFolderId,
         useFullDriveScope,
         enableDriveReceiptUpload,
+        enableAutoSync,
+        autoSyncIntervalMinutes,
         language,
         geminiApiKey,
         geminiModel,
@@ -450,6 +460,43 @@ export function IntegrationSettingsCard({ onConfigChanged }: IntegrationSettings
               <Text style={styles.actionSideText}>Gabung</Text>
             </TouchableOpacity>
           </View>
+
+          <View style={styles.switchRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.switchTitle}>Auto-Sync Periodik</Text>
+              <Text style={styles.hintSmall}>
+                Sinkronisasi otomatis terjadwal saat aplikasi aktif untuk workspace Keluarga / Usaha yang terhubung Google Sheets (Workspace Pribadi tetap lokal kecuali dihubungkan ke Sheet khusus). Nonaktifkan jika ingin sinkron manual saja.
+              </Text>
+            </View>
+            <Switch value={enableAutoSync} onValueChange={setEnableAutoSync} />
+          </View>
+
+          {enableAutoSync && (
+            <>
+              <Text style={styles.label}>Interval Auto-Sync Periodik</Text>
+              <View style={styles.row}>
+                {AUTO_SYNC_INTERVAL_OPTIONS.map((mins) => (
+                  <TouchableOpacity
+                    key={mins}
+                    style={[
+                      styles.chip,
+                      autoSyncIntervalMinutes === mins && styles.chipActive,
+                    ]}
+                    onPress={() => setAutoSyncIntervalMinutes(mins)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        autoSyncIntervalMinutes === mins && styles.chipTextActive,
+                      ]}
+                    >
+                      {mins} mnt
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </>
+          )}
 
           <View style={styles.switchRow}>
             <View style={{ flex: 1 }}>

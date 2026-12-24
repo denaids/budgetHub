@@ -6,6 +6,7 @@ import {
   FAMILY_SHEET_V2_TABS,
   SyncEventEnvelopeSchema,
   buildBusinessCashCloseSheetRows,
+  buildBusinessCatalogSheetRows,
   buildBusinessInvoiceSheetRows,
   buildBusinessMonthlyPnLRows,
   type SyncEventEnvelope,
@@ -122,10 +123,11 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
 
     tabList.forEach((tabName, idx) => {
       const existingHeader = batchHeaders.valueRanges?.[idx]?.values?.[0];
-      if (!existingHeader || existingHeader.length === 0) {
+      const expectedHeader = FAMILY_SHEET_V2_HEADERS[tabName];
+      if (!existingHeader || existingHeader.length < expectedHeader.length) {
         updates.push({
           range: `${tabName}!A1`,
-          values: [FAMILY_SHEET_V2_HEADERS[tabName]],
+          values: [expectedHeader],
         });
       }
     });
@@ -295,6 +297,7 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
       FAMILY_SHEET_V2_TABS.ACCOUNTS,
       FAMILY_SHEET_V2_TABS.CATEGORIES,
       FAMILY_SHEET_V2_TABS.TRANSACTIONS,
+      FAMILY_SHEET_V2_TABS.TRANSACTION_ITEMS,
       FAMILY_SHEET_V2_TABS.BUDGETS,
       FAMILY_SHEET_V2_TABS.BUDGET_LINES,
       FAMILY_SHEET_V2_TABS.SAVINGS_GOALS,
@@ -392,6 +395,32 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
           t.updated_at,
           t.deleted_at ?? "",
           t.savings_goal_id ?? "",
+          t.subtotal_amount ?? "",
+          t.discount_type ?? "",
+          t.discount_value ?? "",
+          t.discount_amount ?? 0,
+        ]),
+      });
+    }
+
+    if (snapshot.transactionItems && snapshot.transactionItems.length > 0) {
+      data.push({
+        range: `${FAMILY_SHEET_V2_TABS.TRANSACTION_ITEMS}!A2`,
+        values: snapshot.transactionItems.map((it) => [
+          it.id,
+          it.transaction_id,
+          it.name,
+          it.quantity_milli ?? "",
+          it.unit_price ?? "",
+          it.line_total ?? "",
+          it.updated_at,
+          it.catalog_item_id ?? "",
+          it.item_kind ?? "goods",
+          it.unit_label ?? "pcs",
+          it.discount_type ?? "",
+          it.discount_value ?? "",
+          it.discount_amount ?? 0,
+          it.line_subtotal ?? "",
         ]),
       });
     }
@@ -525,6 +554,9 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
       snapshot.businessCashCloses ?? [],
       snapshot.accounts
     );
+    const catalogRows = buildBusinessCatalogSheetRows(
+      snapshot.businessCatalogItems ?? []
+    );
 
     await sheetsV2Fetch(
       `/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
@@ -552,6 +584,13 @@ export class GoogleFamilySheetRepository implements FamilySheetRepository {
               values: [
                 BUSINESS_ACCOUNTING_SHEET_HEADERS.TutupKasir,
                 ...cashCloseRows,
+              ],
+            },
+            {
+              range: `${BUSINESS_ACCOUNTING_SHEET_TABS.CATALOG}!A1`,
+              values: [
+                BUSINESS_ACCOUNTING_SHEET_HEADERS.KatalogUsaha,
+                ...catalogRows,
               ],
             },
           ],

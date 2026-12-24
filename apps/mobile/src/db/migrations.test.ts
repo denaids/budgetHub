@@ -118,11 +118,11 @@ describe("SQLite v2 Database Migrations", () => {
       );
       await db.execAsync("PRAGMA user_version = 7;");
 
-      // Re-run migrations as if upgrading APK from v7 -> v8
+      // Re-run migrations as if upgrading APK from v7 -> CURRENT_DB_VERSION
       await runDatabaseMigrations(db);
 
       const ver = await db.getFirstAsync<{ user_version: number }>("PRAGMA user_version;");
-      assert.equal(ver?.user_version, 8);
+      assert.equal(ver?.user_version, CURRENT_DB_VERSION);
 
       const capexCat = await db.getFirstAsync<{
         id: string;
@@ -136,6 +136,43 @@ describe("SQLite v2 Database Migrations", () => {
       assert.equal(capexCat.group_name, "Belanja Modal (CapEx)");
       assert.equal(capexCat.name, "Pembelian Aset & Peralatan");
       assert.ok(capexCat.origin_device_id.length > 0);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it("upgrades v8 database to v9 with business_catalog_items and itemized discount columns", async () => {
+    const { db, raw } = createInMemoryExpoSqliteMock();
+    try {
+      await runDatabaseMigrations(db);
+      await db.execAsync("PRAGMA user_version = 8;");
+      await runDatabaseMigrations(db);
+
+      const ver = await db.getFirstAsync<{ user_version: number }>("PRAGMA user_version;");
+      assert.equal(ver?.user_version, 9);
+
+      const txCols = await db.getAllAsync<{ name: string }>("PRAGMA table_info(transactions);");
+      const txColNames = new Set(txCols.map((c) => c.name));
+      assert.equal(txColNames.has("subtotal_amount"), true);
+      assert.equal(txColNames.has("discount_type"), true);
+      assert.equal(txColNames.has("discount_value"), true);
+      assert.equal(txColNames.has("discount_amount"), true);
+
+      const itemCols = await db.getAllAsync<{ name: string }>(
+        "PRAGMA table_info(transaction_items);"
+      );
+      const itemColNames = new Set(itemCols.map((c) => c.name));
+      assert.equal(itemColNames.has("catalog_item_id"), true);
+      assert.equal(itemColNames.has("item_kind"), true);
+      assert.equal(itemColNames.has("unit_label"), true);
+      assert.equal(itemColNames.has("discount_amount"), true);
+      assert.equal(itemColNames.has("line_subtotal"), true);
+
+      const catalogCols = await db.getAllAsync<{ name: string }>(
+        "PRAGMA table_info(business_catalog_items);"
+      );
+      assert.ok(catalogCols.some((c) => c.name === "default_price"));
+      assert.ok(catalogCols.some((c) => c.name === "kind"));
     } finally {
       raw.close();
     }

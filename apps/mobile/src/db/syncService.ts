@@ -1,9 +1,11 @@
 import {
   AccountSchema,
   BudgetLineSchema,
+  BusinessCatalogItemSchema,
   FAMILY_SHEETS_V2_VERSION,
   MonthlyBudgetSchema,
   SavingsGoalSchema,
+  TransactionItemSchema,
   V2CategorySchema,
   V2TransactionBaseSchema,
   WorkspaceDirectoryEntrySchema,
@@ -23,6 +25,7 @@ import {
   type SyncStats,
   type SyncStatus,
   type Transaction,
+  type TransactionItem,
   type V2Category,
   type V2Transaction,
 } from "@budget-hub/shared";
@@ -45,6 +48,7 @@ import {
   hasDedicatedPersonalSheet,
   listAccounts,
   listBusinessCashCloses,
+  listBusinessCatalogItems,
   listBusinessInvoices,
   listV2Categories,
   listWorkspaceDirectoryRows,
@@ -252,6 +256,7 @@ async function getLocalEntityState(
     budget_line: "budget_lines",
     savings_goal: "savings_goals",
     workspace: "workspaces",
+    business_catalog_item: "business_catalog_items",
   };
   const table = tableMap[entityType];
   const row = await db.getFirstAsync<Record<string, unknown>>(
@@ -352,10 +357,11 @@ async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void
     await db.runAsync(
       `INSERT OR REPLACE INTO transactions (
         id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
-        amount, transaction_date, merchant, note, payment_method,
+        amount, subtotal_amount, discount_type, discount_value, discount_amount,
+        transaction_date, merchant, note, payment_method,
         payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
         created_at, updated_at, revision, origin_device_id, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         tx.id,
         tx.workspace_id,
@@ -365,6 +371,12 @@ async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void
         tx.category_id,
         tx.savings_goal_id ?? null,
         toIntegerRupiah(tx.amount),
+        tx.subtotal_amount !== null && tx.subtotal_amount !== undefined
+          ? toIntegerRupiah(tx.subtotal_amount)
+          : null,
+        tx.discount_type ?? null,
+        tx.discount_value ?? null,
+        tx.discount_amount !== undefined ? toIntegerRupiah(tx.discount_amount) : 0,
         tx.transaction_date,
         tx.merchant,
         tx.note,
@@ -381,6 +393,41 @@ async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void
         tx.deleted_at,
       ]
     );
+    if (Array.isArray(rawPayload.items)) {
+      await db.runAsync("DELETE FROM transaction_items WHERE transaction_id = ?", [tx.id]);
+      for (const rawItem of rawPayload.items) {
+        const parsedItem = TransactionItemSchema.safeParse({
+          ...(rawItem as Record<string, unknown>),
+          transaction_id: tx.id,
+        });
+        if (!parsedItem.success) continue;
+        const item = parsedItem.data;
+        await db.runAsync(
+          `INSERT OR REPLACE INTO transaction_items (
+            id, transaction_id, name, quantity_milli, unit_price, line_total,
+            catalog_item_id, item_kind, unit_label, discount_type, discount_value, discount_amount, line_subtotal,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            item.id,
+            tx.id,
+            item.name,
+            item.quantity_milli,
+            item.unit_price,
+            item.line_total,
+            item.catalog_item_id ?? null,
+            item.item_kind ?? "goods",
+            item.unit_label ?? "pcs",
+            item.discount_type ?? null,
+            item.discount_value ?? null,
+            item.discount_amount ?? 0,
+            item.line_subtotal ?? item.line_total ?? null,
+            item.created_at || now,
+            item.updated_at || now,
+          ]
+        );
+      }
+    }
   } else if (ev.entityType === "budget") {
     if (ev.operation === "delete") {
       await db.runAsync(
@@ -523,6 +570,41 @@ async function applyRemoteSyncEventToSqlite(ev: SyncEventEnvelope): Promise<void
         goal.updated_at,
         goal.revision,
         goal.deleted_at,
+      ]
+    );
+  } else if (ev.entityType === "business_catalog_item") {
+    if (ev.operation === "delete") {
+      await db.runAsync(
+        "UPDATE business_catalog_items SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?",
+        [ev.occurredAt, ev.revision, ev.occurredAt, ev.entityId]
+      );
+      return;
+    }
+    const ci = BusinessCatalogItemSchema.parse({
+      ...rawPayload,
+      workspace_id: ev.workspaceId,
+      revision: ev.revision,
+    });
+    await db.runAsync(
+      `INSERT OR REPLACE INTO business_catalog_items (
+        id, workspace_id, kind, sku, name, unit_label, default_price, default_category_id,
+        is_active, created_at, updated_at, revision, origin_device_id, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        ci.id,
+        ci.workspace_id,
+        ci.kind,
+        ci.sku,
+        ci.name,
+        ci.unit_label,
+        toIntegerRupiah(ci.default_price),
+        ci.default_category_id,
+        ci.is_active ? 1 : 0,
+        ci.created_at,
+        ci.updated_at,
+        ci.revision,
+        ci.origin_device_id,
+        ci.deleted_at,
       ]
     );
   }
@@ -802,17 +884,25 @@ export async function runFullSync(
         accounts,
         categories,
         transactions,
+        transactionItems,
         budgets,
         budgetLines,
         savingsGoals,
         businessInvoices,
         businessCashCloses,
+        businessCatalogItems,
       ] = await Promise.all([
         listWorkspaceMembers(familyWs.id),
         listAccounts(familyWs.id, true),
         listV2Categories(familyWs.id, true),
         db.getAllAsync<V2Transaction>(
           "SELECT * FROM transactions WHERE workspace_id = ? AND status = 'posted'",
+          [familyWs.id]
+        ),
+        db.getAllAsync<TransactionItem>(
+          `SELECT ti.* FROM transaction_items ti
+           JOIN transactions t ON t.id = ti.transaction_id
+           WHERE t.workspace_id = ? AND t.status = 'posted' AND t.deleted_at IS NULL`,
           [familyWs.id]
         ),
         db.getAllAsync<MonthlyBudget>(
@@ -835,6 +925,9 @@ export async function runFullSync(
         familyWs.type === "business"
           ? listBusinessCashCloses(familyWs.id)
           : Promise.resolve([]),
+        familyWs.type === "business"
+          ? listBusinessCatalogItems(familyWs.id, true)
+          : Promise.resolve([]),
       ]);
 
       const workspaceDirectory =
@@ -848,11 +941,13 @@ export async function runFullSync(
         accounts,
         categories,
         transactions,
+        transactionItems,
         budgets,
         budgetLines,
         savingsGoals,
         businessInvoices,
         businessCashCloses,
+        businessCatalogItems,
       });
     } catch {
       // Materialized view projection is best-effort; ChangeLog already safely committed

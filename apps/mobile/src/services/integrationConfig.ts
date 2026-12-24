@@ -6,6 +6,18 @@ import { hashPinWithSalt, verifySaltedPinHash } from "./cryptoBackup";
 export type IntegrationMode = "standalone" | "backend";
 export type AppLanguage = "id" | "en";
 
+export const AUTO_SYNC_INTERVAL_OPTIONS = [2, 5, 15, 30] as const;
+export const DEFAULT_AUTO_SYNC_INTERVAL_MINUTES = 5;
+
+export function normalizeAutoSyncIntervalMinutes(raw: number | string | null | undefined): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_AUTO_SYNC_INTERVAL_MINUTES;
+  const rounded = Math.round(num);
+  if (rounded < 1) return 1;
+  if (rounded > 120) return 120;
+  return rounded;
+}
+
 export interface IntegrationConfig {
   mode: IntegrationMode;
   // Standalone Google OAuth & Resources (non-secret identifiers)
@@ -15,9 +27,11 @@ export interface IntegrationConfig {
   googleUserEmail: string;
   googleUserSubject: string;
   useFullDriveScope: boolean;
-  // Privacy & Backup Preferences
+  // Privacy, Sync & Backup Preferences
   enableDriveReceiptUpload: boolean;
   enableAutoBackup: boolean;
+  enableAutoSync: boolean;
+  autoSyncIntervalMinutes: number;
   language: AppLanguage;
   // Standalone Gemini AI
   geminiApiKey: string;
@@ -37,6 +51,8 @@ const KEYS = {
   USE_FULL_DRIVE_SCOPE: "google_use_full_drive_scope",
   ENABLE_DRIVE_RECEIPT_UPLOAD: "enable_drive_receipt_upload",
   ENABLE_AUTO_BACKUP: "enable_auto_backup",
+  ENABLE_AUTO_SYNC: "enable_auto_sync",
+  AUTO_SYNC_INTERVAL_MINUTES: "auto_sync_interval_minutes",
   APP_LANGUAGE: "app_language",
   GEMINI_MODEL: "gemini_model",
   BACKEND_API_URL: "backend_api_url",
@@ -143,6 +159,8 @@ export async function getIntegrationConfig(): Promise<IntegrationConfig> {
     useFullDriveScope,
     enableDriveReceiptUpload,
     enableAutoBackup,
+    enableAutoSync,
+    autoSyncIntervalMinutes,
     language,
     geminiModel,
     backendApiUrl,
@@ -158,6 +176,8 @@ export async function getIntegrationConfig(): Promise<IntegrationConfig> {
     getSyncMeta(KEYS.USE_FULL_DRIVE_SCOPE),
     getSyncMeta(KEYS.ENABLE_DRIVE_RECEIPT_UPLOAD),
     getSyncMeta(KEYS.ENABLE_AUTO_BACKUP),
+    getSyncMeta(KEYS.ENABLE_AUTO_SYNC),
+    getSyncMeta(KEYS.AUTO_SYNC_INTERVAL_MINUTES),
     getSyncMeta(KEYS.APP_LANGUAGE),
     getSyncMeta(KEYS.GEMINI_MODEL),
     getSyncMeta(KEYS.BACKEND_API_URL),
@@ -178,6 +198,8 @@ export async function getIntegrationConfig(): Promise<IntegrationConfig> {
     useFullDriveScope: useFullDriveScope === "true",
     enableDriveReceiptUpload: enableDriveReceiptUpload === "true",
     enableAutoBackup: enableAutoBackup === "true",
+    enableAutoSync: enableAutoSync === null ? true : enableAutoSync === "true",
+    autoSyncIntervalMinutes: normalizeAutoSyncIntervalMinutes(autoSyncIntervalMinutes),
     language: language === "en" ? "en" : "id",
     geminiApiKey: geminiApiKey || "",
     geminiModel:
@@ -225,6 +247,17 @@ export async function saveIntegrationConfig(
   }
   if (patch.enableAutoBackup !== undefined) {
     tasks.push(setSyncMeta(KEYS.ENABLE_AUTO_BACKUP, patch.enableAutoBackup ? "true" : "false"));
+  }
+  if (patch.enableAutoSync !== undefined) {
+    tasks.push(setSyncMeta(KEYS.ENABLE_AUTO_SYNC, patch.enableAutoSync ? "true" : "false"));
+  }
+  if (patch.autoSyncIntervalMinutes !== undefined) {
+    tasks.push(
+      setSyncMeta(
+        KEYS.AUTO_SYNC_INTERVAL_MINUTES,
+        String(normalizeAutoSyncIntervalMinutes(patch.autoSyncIntervalMinutes))
+      )
+    );
   }
   if (patch.language !== undefined) {
     tasks.push(setSyncMeta(KEYS.APP_LANGUAGE, patch.language));

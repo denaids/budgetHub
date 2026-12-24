@@ -53,6 +53,7 @@ interface ActivityScreenProps {
   workspace: Workspace;
   refreshTrigger: number;
   onAddTransaction: () => void;
+  onAddBusinessSale?: () => void;
   onEditTransaction: (tx: V2TransactionRich) => void;
   onDataChanged: () => void;
 }
@@ -61,6 +62,7 @@ export function ActivityScreen({
   workspace,
   refreshTrigger,
   onAddTransaction,
+  onAddBusinessSale,
   onEditTransaction,
   onDataChanged,
 }: ActivityScreenProps) {
@@ -149,6 +151,14 @@ export function ActivityScreen({
             placeholder="Cari toko, catatan..."
             placeholderTextColor="#94A3B8"
           />
+          {workspace.type === "business" && onAddBusinessSale && (
+            <TouchableOpacity
+              style={[styles.addBtn, { backgroundColor: "#0F766E" }]}
+              onPress={onAddBusinessSale}
+            >
+              <Text style={styles.addBtnText}>+ Jual</Text>
+            </TouchableOpacity>
+          )}
           <TouchableOpacity style={styles.addBtn} onPress={onAddTransaction}>
             <Text style={styles.addBtnText}>+ Catat</Text>
           </TouchableOpacity>
@@ -331,6 +341,15 @@ export function ActivityScreen({
                           <Text style={styles.sharedBadgeText}>KE KELUARGA</Text>
                         </View>
                       )}
+                      {workspace.type === "business" &&
+                        ((tx.discount_amount ?? 0) > 0 ||
+                          (tx.subtotal_amount !== null &&
+                            tx.subtotal_amount !== undefined &&
+                            tx.subtotal_amount > tx.amount)) && (
+                          <View style={styles.sharedBadge}>
+                            <Text style={styles.sharedBadgeText}>DISKON</Text>
+                          </View>
+                        )}
                     </View>
                     <Text style={styles.txMeta}>
                       {tx.transaction_date} •{" "}

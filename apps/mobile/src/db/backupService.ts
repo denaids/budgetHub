@@ -8,6 +8,7 @@ import {
   type BackupSnapshot,
   type BackupV2Snapshot,
   type BudgetLine,
+  type BusinessCatalogItem,
   type GoalContribution,
   type MonthlyBudget,
   type SavingsGoal,
@@ -93,6 +94,7 @@ export async function createLocalBackupV2Snapshot(): Promise<BackupV2Snapshot> {
     budgetLines,
     savingsGoals,
     goalContributions,
+    rawCatalogItems,
   ] = await Promise.all([
     db.getAllAsync<Workspace>("SELECT * FROM workspaces"),
     db.getAllAsync<Omit<Account, "is_archived"> & { is_archived: number }>(
@@ -110,6 +112,9 @@ export async function createLocalBackupV2Snapshot(): Promise<BackupV2Snapshot> {
     db.getAllAsync<BudgetLine>("SELECT * FROM budget_lines"),
     db.getAllAsync<SavingsGoal>("SELECT * FROM savings_goals"),
     db.getAllAsync<GoalContribution>("SELECT * FROM goal_contributions"),
+    db.getAllAsync<Omit<BusinessCatalogItem, "is_active"> & { is_active: number }>(
+      "SELECT * FROM business_catalog_items"
+    ),
   ]);
 
   const now = new Date().toISOString();
@@ -131,8 +136,26 @@ export async function createLocalBackupV2Snapshot(): Promise<BackupV2Snapshot> {
     transactions: transactions.map((t) => ({
       ...t,
       amount: toIntegerRupiah(t.amount),
+      subtotal_amount:
+        t.subtotal_amount !== null && t.subtotal_amount !== undefined
+          ? toIntegerRupiah(t.subtotal_amount)
+          : null,
+      discount_amount:
+        t.discount_amount !== null && t.discount_amount !== undefined
+          ? toIntegerRupiah(t.discount_amount)
+          : 0,
     })),
-    transaction_items: transactionItems,
+    transaction_items: transactionItems.map((it) => ({
+      ...it,
+      discount_amount:
+        it.discount_amount !== null && it.discount_amount !== undefined
+          ? toIntegerRupiah(it.discount_amount)
+          : 0,
+      line_subtotal:
+        it.line_subtotal !== null && it.line_subtotal !== undefined
+          ? toIntegerRupiah(it.line_subtotal)
+          : null,
+    })),
     budgets,
     budget_lines: budgetLines.map((l) => ({
       ...l,
@@ -146,6 +169,11 @@ export async function createLocalBackupV2Snapshot(): Promise<BackupV2Snapshot> {
     goal_contributions: goalContributions.map((gc) => ({
       ...gc,
       amount: toIntegerRupiah(gc.amount),
+    })),
+    business_catalog_items: rawCatalogItems.map((ci) => ({
+      ...ci,
+      default_price: toIntegerRupiah(ci.default_price),
+      is_active: ci.is_active === 1,
     })),
   });
 
@@ -206,6 +234,7 @@ async function applyV2SnapshotToDatabase(
       await db.runAsync("DELETE FROM budget_lines");
       await db.runAsync("DELETE FROM budgets");
       await db.runAsync("DELETE FROM transaction_items");
+      await db.runAsync("DELETE FROM business_catalog_items");
       await db.runAsync("DELETE FROM receipts");
       await db.runAsync("DELETE FROM transactions");
       await db.runAsync("DELETE FROM categories");
@@ -311,6 +340,31 @@ async function applyV2SnapshotToDatabase(
       );
     }
 
+    for (const ci of snapshot.business_catalog_items ?? []) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO business_catalog_items (
+          id, workspace_id, kind, sku, name, unit_label, default_price, default_category_id,
+          is_active, created_at, updated_at, revision, origin_device_id, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          ci.id,
+          ci.workspace_id,
+          ci.kind,
+          ci.sku,
+          ci.name,
+          ci.unit_label,
+          toIntegerRupiah(ci.default_price),
+          ci.default_category_id,
+          ci.is_active ? 1 : 0,
+          ci.created_at,
+          ci.updated_at,
+          ci.revision,
+          ci.origin_device_id,
+          ci.deleted_at,
+        ]
+      );
+    }
+
     for (const tx of snapshot.transactions) {
       if (mode === "MERGE") {
         const pending = await db.getFirstAsync<{ id: string }>(
@@ -323,10 +377,11 @@ async function applyV2SnapshotToDatabase(
       await db.runAsync(
         `INSERT OR REPLACE INTO transactions (
           id, workspace_id, type, account_id, destination_account_id, category_id, savings_goal_id,
-          amount, transaction_date, merchant, note, payment_method,
+          amount, subtotal_amount, discount_type, discount_value, discount_amount,
+          transaction_date, merchant, note, payment_method,
           payer_user_id, beneficiary_user_id, source, status, created_by_user_id,
           created_at, updated_at, revision, origin_device_id, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           tx.id,
           tx.workspace_id,
@@ -336,6 +391,12 @@ async function applyV2SnapshotToDatabase(
           tx.category_id,
           tx.savings_goal_id ?? null,
           toIntegerRupiah(tx.amount),
+          tx.subtotal_amount !== null && tx.subtotal_amount !== undefined
+            ? toIntegerRupiah(tx.subtotal_amount)
+            : null,
+          tx.discount_type ?? null,
+          tx.discount_value ?? null,
+          tx.discount_amount !== undefined ? toIntegerRupiah(tx.discount_amount) : 0,
           tx.transaction_date,
           tx.merchant,
           tx.note,
@@ -357,8 +418,10 @@ async function applyV2SnapshotToDatabase(
     for (const item of snapshot.transaction_items) {
       await db.runAsync(
         `INSERT OR REPLACE INTO transaction_items (
-          id, transaction_id, name, quantity_milli, unit_price, line_total, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, transaction_id, name, quantity_milli, unit_price, line_total,
+          catalog_item_id, item_kind, unit_label, discount_type, discount_value, discount_amount, line_subtotal,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           item.id,
           item.transaction_id,
@@ -366,6 +429,13 @@ async function applyV2SnapshotToDatabase(
           item.quantity_milli,
           item.unit_price,
           item.line_total,
+          item.catalog_item_id ?? null,
+          item.item_kind ?? "goods",
+          item.unit_label ?? "pcs",
+          item.discount_type ?? null,
+          item.discount_value ?? null,
+          item.discount_amount ?? 0,
+          item.line_subtotal ?? item.line_total ?? null,
           item.created_at,
           item.updated_at,
         ]

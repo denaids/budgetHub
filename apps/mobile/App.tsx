@@ -9,9 +9,11 @@ import {
 import Constants, { ExecutionEnvironment } from "expo-constants";
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
+  type AppStateStatus,
   Modal,
   Linking,
   ScrollView,
@@ -24,6 +26,8 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { BrandLogo } from "./src/components/BrandLogo";
+import { BusinessReceiptModal } from "./src/components/BusinessReceiptModal";
+import { BusinessSaleComposerModal } from "./src/components/BusinessSaleComposerModal";
 import { FeatureIcon, type FeatureIconName } from "./src/components/FeatureIcon";
 import { FamilySetupWizard } from "./src/components/FamilySetupWizard";
 import { applyFamilyInvite } from "./src/services/inviteActions";
@@ -34,6 +38,7 @@ import {
   FAMILY_WORKSPACE_ID,
   PERSONAL_WORKSPACE_ID,
   getActiveWorkspace,
+  getTransactionItems,
   listWorkspaces,
   switchActiveWorkspace,
   type V2TransactionRich,
@@ -52,6 +57,7 @@ import { HomeScreen } from "./src/screens/HomeScreen";
 import { ReportsScreen } from "./src/screens/ReportsScreen";
 import { SettingsScreen } from "./src/screens/SettingsScreen";
 import {
+  DEFAULT_AUTO_SYNC_INTERVAL_MINUTES,
   getIntegrationConfig,
   hasAppPinConfigured,
   verifyAppPin,
@@ -118,10 +124,23 @@ export default function App() {
   const [composerAutoScan, setComposerAutoScan] = useState(false);
   const [editingTx, setEditingTx] = useState<V2TransactionRich | null>(null);
 
-  // Sync state
+  // Business Sale Composer & Instant Receipt modals
+  const [saleComposerVisible, setSaleComposerVisible] = useState(false);
+  const [editingSaleTx, setEditingSaleTx] = useState<V2TransactionRich | null>(null);
+  const [instantReceiptTx, setInstantReceiptTx] = useState<V2TransactionRich | null>(null);
+
+  // Sync & Periodic Auto-Sync state
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [syncing, setSyncing] = useState(false);
+  const syncingRef = useRef(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
+  const [autoSyncIntervalMinutes, setAutoSyncIntervalMinutes] = useState<number>(
+    DEFAULT_AUTO_SYNC_INTERVAL_MINUTES
+  );
+  const [appState, setAppState] = useState<AppStateStatus>(
+    (AppState.currentState as AppStateStatus | null | undefined) ?? "active"
+  );
   const [syncStats, setSyncStats] = useState<ExtendedSyncStats>({
     pending_count: 0,
     failed_count: 0,
@@ -143,6 +162,8 @@ export default function App() {
     setWorkspaces(wsList);
     setActiveWorkspace(currentWs);
     setLang(cfg.language);
+    setAutoSyncEnabled(cfg.enableAutoSync);
+    setAutoSyncIntervalMinutes(cfg.autoSyncIntervalMinutes);
     const stats = await getSyncStats(wsIdOverride ?? currentWs.id);
     setSyncStats(stats);
   }, []);
@@ -230,38 +251,90 @@ export default function App() {
     setRefreshTrigger((n) => n + 1);
   };
 
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppState(next);
+    });
+    return () => sub.remove();
+  }, []);
+
   const canSyncActive = Boolean(
     activeWorkspace &&
       (activeWorkspace.type !== "personal" || syncStats.ui_state !== "PERSONAL_LOCAL")
   );
 
-  const handleSync = async (overrideWorkspaceId?: string) => {
-    if (syncing) return;
-    const targetWsId =
-      overrideWorkspaceId ??
-      (canSyncActive && activeWorkspace ? activeWorkspace.id : FAMILY_WORKSPACE_ID);
-    const targetWsName =
-      workspaces.find((w) => w.id === targetWsId)?.name ?? "Keluarga";
+  const handleSync = useCallback(
+    async (overrideWorkspaceId?: string, options?: { silent?: boolean }) => {
+      if (syncingRef.current) return;
+      const targetWsId =
+        overrideWorkspaceId ??
+        (canSyncActive && activeWorkspace ? activeWorkspace.id : FAMILY_WORKSPACE_ID);
+      const targetWsName =
+        workspaces.find((w) => w.id === targetWsId)?.name ?? "Keluarga";
 
-    setSyncing(true);
-    setSyncMessage(null);
-    try {
-      const result = await runFullSync(targetWsId);
-      await refreshAppState(activeWorkspace?.id);
-      setRefreshTrigger((n) => n + 1);
-      setSyncMessage(
-        `Sinkron ${targetWsName} selesai (${result.pushed} terkirim, ${result.eventsPulled} pembaruan diterima${
-          result.conflictsDetected > 0 ? `, ${result.conflictsDetected} konflik perlu ditinjau` : ""
-        }).`
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Tidak dapat menjangkau Google Sheets";
-      setSyncMessage(msg);
-      await refreshAppState();
-    } finally {
-      setSyncing(false);
+      syncingRef.current = true;
+      setSyncing(true);
+      if (!options?.silent) {
+        setSyncMessage(null);
+      }
+      try {
+        const result = await runFullSync(targetWsId);
+        await refreshAppState(activeWorkspace?.id);
+        if (!options?.silent || result.pushed > 0 || result.eventsPulled > 0 || result.conflictsDetected > 0) {
+          setRefreshTrigger((n) => n + 1);
+        }
+        if (!options?.silent) {
+          setSyncMessage(
+            `Sinkron ${targetWsName} selesai (${result.pushed} terkirim, ${result.eventsPulled} pembaruan diterima${
+              result.conflictsDetected > 0 ? `, ${result.conflictsDetected} konflik perlu ditinjau` : ""
+            }).`
+          );
+        }
+      } catch (err) {
+        if (!options?.silent) {
+          const msg = err instanceof Error ? err.message : "Tidak dapat menjangkau Google Sheets";
+          setSyncMessage(msg);
+        }
+        await refreshAppState();
+      } finally {
+        syncingRef.current = false;
+        setSyncing(false);
+      }
+    },
+    [activeWorkspace, canSyncActive, refreshAppState, workspaces]
+  );
+
+  // Periodic Auto-Sync while app is in foreground (can be disabled in Pengaturan)
+  useEffect(() => {
+    if (
+      !dbReady ||
+      locked ||
+      !autoSyncEnabled ||
+      !canSyncActive ||
+      !activeWorkspace ||
+      appState !== "active" ||
+      syncStats.ui_state === "PERMISSION_EXPIRED"
+    ) {
+      return;
     }
-  };
+
+    const intervalMs = Math.max(1, autoSyncIntervalMinutes) * 60_000;
+    const timer = setInterval(() => {
+      handleSync(activeWorkspace.id, { silent: true }).catch(() => {});
+    }, intervalMs);
+
+    return () => clearInterval(timer);
+  }, [
+    dbReady,
+    locked,
+    autoSyncEnabled,
+    autoSyncIntervalMinutes,
+    canSyncActive,
+    activeWorkspace,
+    appState,
+    syncStats.ui_state,
+    handleSync,
+  ]);
 
   const openQuickComposer = (
     type: V2TransactionType,
@@ -275,7 +348,20 @@ export default function App() {
     setComposerVisible(true);
   };
 
-  const openEditComposer = (tx: V2TransactionRich) => {
+  const openBusinessSaleComposer = (tx: V2TransactionRich | null = null) => {
+    setEditingSaleTx(tx);
+    setSaleComposerVisible(true);
+  };
+
+  const openEditComposer = async (tx: V2TransactionRich) => {
+    if (activeWorkspace?.type === "business" && tx.type === "income") {
+      const hasSubtotal = tx.subtotal_amount !== null && tx.subtotal_amount !== undefined;
+      const items = tx.items.length > 0 ? tx.items : await getTransactionItems(tx.id);
+      if (hasSubtotal || items.length > 0) {
+        openBusinessSaleComposer({ ...tx, items });
+        return;
+      }
+    }
     setEditingTx(tx);
     setComposerInitialType(tx.type);
     setComposerInitialGoalId(tx.savings_goal_id ?? null);
@@ -456,6 +542,11 @@ export default function App() {
                 • {new Date(syncStats.last_synced_at).toLocaleTimeString("id-ID")}
               </Text>
             )}
+            {canSyncActive && (
+              <Text style={styles.syncTimestamp}>
+                • {autoSyncEnabled ? `Auto ${autoSyncIntervalMinutes}m` : "Manual"}
+              </Text>
+            )}
           </View>
           {syncMessage && <Text style={styles.syncFeedback}>{syncMessage}</Text>}
         </View>
@@ -469,6 +560,7 @@ export default function App() {
               refreshTrigger={refreshTrigger}
               onSwitchWorkspace={handleSwitchWorkspace}
               onOpenQuickTransaction={openQuickComposer}
+              onOpenBusinessSale={() => openBusinessSaleComposer(null)}
               onEditTransaction={openEditComposer}
               onNavigateTab={(tab) => setActiveScreen(tab)}
               onDataChanged={() => {
@@ -497,6 +589,11 @@ export default function App() {
               workspace={activeWorkspace}
               refreshTrigger={refreshTrigger}
               onAddTransaction={() => openQuickComposer("expense", false)}
+              onAddBusinessSale={
+                activeWorkspace.type === "business"
+                  ? () => openBusinessSaleComposer(null)
+                  : undefined
+              }
               onEditTransaction={openEditComposer}
               onDataChanged={() => {
                 refreshAppState();
@@ -572,6 +669,34 @@ export default function App() {
               setRefreshTrigger((n) => n + 1);
             }}
           />
+        )}
+
+        {/* Business Itemized Sale Composer & Instant Receipt Modal */}
+        {activeWorkspace && activeWorkspace.type === "business" && (
+          <>
+            <BusinessSaleComposerModal
+              visible={saleComposerVisible}
+              workspace={activeWorkspace}
+              editingTransaction={editingSaleTx}
+              onClose={() => {
+                setSaleComposerVisible(false);
+                setEditingSaleTx(null);
+              }}
+              onSaved={(savedTx, openReceipt) => {
+                refreshAppState();
+                setRefreshTrigger((n) => n + 1);
+                if (openReceipt && savedTx) {
+                  setInstantReceiptTx(savedTx);
+                }
+              }}
+            />
+            <BusinessReceiptModal
+              visible={Boolean(instantReceiptTx)}
+              workspace={activeWorkspace}
+              transaction={instantReceiptTx}
+              onClose={() => setInstantReceiptTx(null)}
+            />
+          </>
         )}
 
         {/* First-Run Onboarding Modal */}
